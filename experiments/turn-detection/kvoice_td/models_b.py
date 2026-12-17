@@ -50,6 +50,7 @@ class CausalGRUTurnModel(nn.Module):
         hidden_dim: int = 256,
         num_layers: int = 2,
         dropout: float = 0.1,
+        dual_head: bool = False,
     ):
         super().__init__()
         if num_layers != 2:
@@ -58,6 +59,7 @@ class CausalGRUTurnModel(nn.Module):
         self.proj_dim = proj_dim
         self.hidden_dim = hidden_dim
         self.num_layers = num_layers
+        self.dual_head = dual_head
 
         self.frontend = CausalLogMelFrontend()
         self.register_buffer("feat_mean", torch.zeros(in_dim, dtype=torch.float32))
@@ -76,6 +78,7 @@ class CausalGRUTurnModel(nn.Module):
         )
         self.out_norm = nn.LayerNorm(hidden_dim)
         self.head = nn.Linear(hidden_dim, 1)
+        self.speech_head = nn.Linear(hidden_dim, 1) if dual_head else None
 
     def param_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -99,6 +102,19 @@ class CausalGRUTurnModel(nn.Module):
     def _normalize(self, feat: torch.Tensor) -> torch.Tensor:
         return (feat - self.feat_mean) / self.feat_std
 
+    def forward_features_dual(
+        self,
+        feats: torch.Tensor,
+        h_init: torch.Tensor | None = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Sequence forward returning (end_logits, optional speech_logits, h_final)."""
+        x = F.gelu(self.proj_norm(self.proj(self._normalize(feats))))
+        y, h_final = self.gru(x, h_init)
+        yn = self.out_norm(y)
+        end_logits = self.head(yn).squeeze(-1) / self.temperature.clamp(min=0.05)
+        speech_logits = self.speech_head(yn).squeeze(-1) if self.speech_head is not None else None
+        return end_logits, speech_logits, h_final
+
     def forward_features(
         self,
         feats: torch.Tensor,
@@ -113,9 +129,7 @@ class CausalGRUTurnModel(nn.Module):
             logits: (B, T)
             h_final: (2, B, 256)
         """
-        x = F.gelu(self.proj_norm(self.proj(self._normalize(feats))))
-        y, h_final = self.gru(x, h_init)
-        logits = self.head(self.out_norm(y)).squeeze(-1) / self.temperature.clamp(min=0.05)
+        logits, _, h_final = self.forward_features_dual(feats, h_init)
         return logits, h_final
 
     def forward(self, wav: torch.Tensor) -> torch.Tensor:
@@ -189,31 +203,32 @@ def compute_route_b_loss(
     teacher_mask: torch.Tensor | None = None,
     alpha_hard: float = 0.8,
     alpha_soft: float = 0.2,
+    speech_logits: torch.Tensor | None = None,
+    speech_labels: torch.Tensor | None = None,
+    speech_mask: torch.Tensor | None = None,
+    speech_loss_weight: float = 0.3,
 ) -> torch.Tensor:
-    """Per-pause normalized masked BCE loss (plus optional causal distillation soft target).
-
-    Args:
-        logits: (B, T)
-        labels: (B, T) float in {0, 1} on supervised pause frames
-        mask: (B, T) float in {0, 1}, 1 only on supervised pause candidate frames
-        pause_weights: (B, T) normalized weight per pause so long pauses don't dominate short ones
-        teacher_probs: optional (B, T) offline causal teacher probabilities
-        teacher_mask: optional (B, T) 1 where teacher_probs is valid
-    """
+    """Per-pause normalized masked BCE loss (+ optional auxiliary frame p_speech head + optional causal distillation)."""
     raw_bce = F.binary_cross_entropy_with_logits(logits, labels.float(), reduction="none")
     asym = torch.where(labels < 0.5, torch.full_like(labels, false_cut_weight), torch.ones_like(labels))
     eff_w = mask * pause_weights * asym
     denom = eff_w.sum().clamp(min=1e-6)
     hard_loss = (raw_bce * eff_w).sum() / denom
 
-    if teacher_probs is None or teacher_mask is None:
-        return hard_loss
+    total_loss = hard_loss
+    if teacher_probs is not None and teacher_mask is not None:
+        t_w = mask * teacher_mask * pause_weights
+        t_denom = t_w.sum()
+        if float(t_denom.item()) >= 1e-6:
+            soft_bce = F.binary_cross_entropy_with_logits(logits, teacher_probs.float().clamp(1e-4, 1.0 - 1e-4), reduction="none")
+            soft_loss = (soft_bce * t_w).sum() / t_denom
+            total_loss = alpha_hard * hard_loss + alpha_soft * soft_loss
 
-    t_w = mask * teacher_mask * pause_weights
-    t_denom = t_w.sum()
-    if float(t_denom.item()) < 1e-6:
-        return hard_loss
+    if speech_logits is not None and speech_labels is not None and speech_mask is not None:
+        sp_denom = speech_mask.sum()
+        if float(sp_denom.item()) >= 1.0:
+            sp_bce = F.binary_cross_entropy_with_logits(speech_logits, speech_labels.float(), reduction="none")
+            sp_loss = (sp_bce * speech_mask).sum() / sp_denom
+            total_loss = total_loss + speech_loss_weight * sp_loss
 
-    soft_bce = F.binary_cross_entropy_with_logits(logits, teacher_probs.float().clamp(1e-4, 1.0 - 1e-4), reduction="none")
-    soft_loss = (soft_bce * t_w).sum() / t_denom
-    return alpha_hard * hard_loss + alpha_soft * soft_loss
+    return total_loss

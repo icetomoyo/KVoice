@@ -1,14 +1,13 @@
-"""Entrypoint: prepare.py — Phase 1.6 unified single-timeline dataset builder.
+"""Entrypoint: prepare.py — Phase 2.0 unified single-timeline dataset builder.
 
-Delegates all chronological stitching, final-waveform VAD onset/offset measurement,
-symmetric room-tone generation, and strict intent labeling (`mid_turn` / `turn_end` / `unknown`)
-to `kvoice_td/timeline.py` so ASCEND and AMI share ONE bug-free timeline implementation.
-
-Enforces:
-- 0 duplicate turns inside or across continuous streams (`duplicate_turns_across_streams == 0`)
-- 0 multi-speaker streams (`multi_speaker_streams == 0`)
-- Strict 3-axis isolation (`raw_speaker_id`, `raw_session_id`, AND `script_family` all `passed == True`)
-- Deduplicated turn accounting + per-language unique speaker disclosure
+Phase 2.0 upgrades:
+1. Preserves ALL filtered short/long/non-target utterances' raw `[start_s, end_s]` timestamps BEFORE
+   running `annotate_raw_adjacency()` so dropping a short clip NEVER fabricates fake `>= 1.5s` turn ends.
+2. Integrates `AISHELL/AISHELL-4` (Apache-2.0 real Mandarin multi-speaker meetings with Praat TextGrid
+   timestamps) with strict single-speaker & crosstalk-free filtering to raise Mandarin eval coverage
+   from 2 speakers to ~20+ independent speakers.
+3. Constructs `eval_hard_matched_pauses.jsonl` where positive (`turn_end`) and negative (`mid_turn`)
+   pauses share identical observed silence durations (`matched_probe_ms`) so a silence timer gets 0.50 AUC.
 """
 
 from __future__ import annotations
@@ -42,8 +41,10 @@ from kvoice_td.common import (
 from kvoice_td.features import SR
 from kvoice_td.timeline import (
     RawUtterance,
+    build_matched_duration_hard_eval,
     build_unified_timelines,
     compute_script_family,
+    parse_praat_textgrid,
     remove_cross_split_script_overlaps,
     sample_deduplicated_turns,
     verify_three_axis_isolation,
@@ -114,20 +115,10 @@ def parse_ascend_utterances(cfg: dict[str, Any], train_shards: int = 2) -> list[
         "eval": ["main/test-00000-of-00001.parquet"],
     }
     out: list[RawUtterance] = []
+    n_kept = 0
     for role, files in split_files.items():
         for idx, ex in enumerate(iter_hf_parquet(spec["repo"], spec["revision"], files)):
             lang = normalize_lang(ex.get("language"))
-            if lang not in ("zh", "en", "zh-en"):
-                continue
-            try:
-                arr, sr = decode_audio_struct(ex["audio"])
-                wav = to_mono_16k(arr, sr)
-            except Exception:
-                continue
-            dur_s = len(wav) / SR
-            if dur_s < 0.5 or dur_s > 18.0:
-                continue
-
             spk_num = ex.get("original_speaker_id")
             ses_num = ex.get("session_id")
             raw_spk = f"ascend:spk{spk_num}"
@@ -136,7 +127,26 @@ def parse_ascend_utterances(cfg: dict[str, Any], train_shards: int = 2) -> list[
             p_str = str(ex.get("path") or "").replace("\\", "/")
             m = _ASCEND_TS_RE.search(p_str)
             start_s = float(m.group(3)) if m else float(idx) * 10.0
+            path_dur_s = float(m.group(4)) if m else 0.0
 
+            wav: np.ndarray | None = None
+            dur_s = path_dur_s
+            keep = lang in ("zh", "en", "zh-en")
+            if keep:
+                try:
+                    arr, sr = decode_audio_struct(ex["audio"])
+                    wav_cand = to_mono_16k(arr, sr)
+                    dur_s = len(wav_cand) / SR
+                    if 0.5 <= dur_s <= 18.0:
+                        wav = wav_cand
+                    else:
+                        keep = False
+                except Exception:
+                    keep = False
+
+            if keep:
+                n_kept += 1
+            # ALWAYS append to preserve true raw timeline `[start_s, end_s]` even when `keep=False`!
             out.append(RawUtterance(
                 utt_id=utt_id,
                 turn_id=f"{raw_ses}:{utt_id}",
@@ -145,13 +155,14 @@ def parse_ascend_utterances(cfg: dict[str, Any], train_shards: int = 2) -> list[
                 split=role,
                 raw_session_id=raw_ses,
                 raw_speaker_id=raw_spk,
-                language=lang,
+                language=lang if lang in ("zh", "en", "zh-en") else "zh",
                 start_s=start_s,
-                end_s=start_s + dur_s,
+                end_s=start_s + max(dur_s, 0.05),
                 text=str(ex.get("transcription") or ""),
                 wav=wav,
+                keep=keep,
             ))
-    print(f"[prepare] Parsed {len(out)} raw ASCEND utterances.", flush=True)
+    print(f"[prepare] Parsed ASCEND: total_raw={len(out)}, kept={n_kept}, preserved_filtered={len(out)-n_kept}", flush=True)
     return out
 
 
@@ -163,24 +174,34 @@ def parse_ami_utterances(cfg: dict[str, Any], max_per_split: int = 800) -> list[
         "eval": ["ihm/test-00000-of-00004.parquet"],
     }
     out: list[RawUtterance] = []
+    n_kept = 0
     for role, files in split_files.items():
-        seen = 0
+        seen_kept = 0
         for idx, ex in enumerate(iter_hf_parquet(spec["repo"], spec["revision"], files)):
-            if seen >= max_per_split:
+            if seen_kept >= max_per_split:
                 break
-            try:
-                arr, sr = decode_audio_struct(ex["audio"])
-                wav = to_mono_16k(arr, sr)
-            except Exception:
-                continue
-            dur_s = len(wav) / SR
-            if dur_s < 0.4 or dur_s > 15.0:
-                continue
-            seen += 1
             m_id = f"ami:mtg:{ex.get('meeting_id', f'm{idx}')}"
             s_id = f"ami:spk:{ex.get('speaker_id', f's{idx}')}"
             begin_s = float(ex.get("begin_time", float(idx) * 10.0))
-            end_s = float(ex.get("end_time", begin_s + dur_s))
+            end_s = float(ex.get("end_time", begin_s + 0.1))
+
+            wav: np.ndarray | None = None
+            keep = True
+            dur_s = max(0.05, end_s - begin_s)
+            try:
+                arr, sr = decode_audio_struct(ex["audio"])
+                wav_cand = to_mono_16k(arr, sr)
+                dur_s = len(wav_cand) / SR
+                if 0.4 <= dur_s <= 15.0:
+                    wav = wav_cand
+                    seen_kept += 1
+                    n_kept += 1
+                else:
+                    keep = False
+            except Exception:
+                keep = False
+
+            # ALWAYS preserve filtered utterances on the raw timeline!
             out.append(RawUtterance(
                 utt_id=f"ami_{idx}",
                 turn_id=f"{m_id}:{s_id}:{idx}",
@@ -194,8 +215,138 @@ def parse_ami_utterances(cfg: dict[str, Any], max_per_split: int = 800) -> list[
                 end_s=max(end_s, begin_s + dur_s),
                 text=str(ex.get("text") or ""),
                 wav=wav,
+                keep=keep,
             ))
-    print(f"[prepare] Parsed {len(out)} raw AMI utterances.", flush=True)
+    print(f"[prepare] Parsed AMI: total_raw={len(out)}, kept={n_kept}, preserved_filtered={len(out)-n_kept}", flush=True)
+    return out
+
+
+def _aishell4_speaker_group(meeting_key: str) -> str:
+    """Derive speaker-group prefix so distinct AISHELL-4 rooms/sessions get distinct speaker IDs
+    while repeated sessions of the same room share the same speaker ID."""
+    split_dir, stem = meeting_key.split("/", 1)
+    m = re.match(r"(.+_R\d+)", stem)
+    room_key = m.group(1) if m else stem
+    return f"{split_dir}_{room_key}"
+
+
+def parse_aishell4_utterances(
+    cfg: dict[str, Any],
+    train_meetings: int | None = None,
+    dev_meetings: int | None = None,
+    eval_meetings: int | None = None,
+) -> list[RawUtterance]:
+    """Parse real multi-speaker Mandarin meetings from AISHELL/AISHELL-4 (Apache-2.0).
+
+    - Uses channel 0 of the 8-channel FLAC (single real far-field microphone, 16 kHz).
+    - Preserves ALL speaker intervals (including short/long/overlapping/noise `<%>` intervals)
+      on each speaker's raw timeline so `annotate_raw_adjacency()` sees every true event.
+    - Excludes overlapping speech (`keep=False`) and flags `crosstalk_after=True` whenever another
+      speaker speaks within 1.5s after an utterance ends (preventing crosstalk from polluting turn_end!).
+    """
+    spec = cfg["datasets"]["aishell4"]
+    repo = spec["repo"]
+    rev = spec["revision"]
+    lic = spec["license"]
+    meetings_cfg = spec["meetings"]
+
+    caps = {"train": train_meetings, "dev": dev_meetings, "eval": eval_meetings}
+    out: list[RawUtterance] = []
+    n_kept = 0
+    n_overlap_drop = 0
+    n_xtalk_after = 0
+
+    for role in ("train", "dev", "eval"):
+        m_list = list(meetings_cfg.get(role, []))
+        if caps[role] is not None:
+            m_list = m_list[: caps[role]]
+        for m_key in m_list:
+            split_dir, stem = m_key.split("/", 1)
+            tg_rel = f"{split_dir}/TextGrid/{stem}.TextGrid"
+            flac_rel = f"{split_dir}/wav/{stem}.flac"
+            print(f"[prepare] Loading AISHELL-4 ({role}): {stem} ...", flush=True)
+            tg_local = Path(hf_hub_download(repo_id=repo, repo_type="dataset", filename=tg_rel, revision=rev))
+            flac_local = Path(hf_hub_download(repo_id=repo, repo_type="dataset", filename=flac_rel, revision=rev))
+
+            intervals = parse_praat_textgrid(tg_local)
+            # Load channel 0 (single real microphone) and ensure 16 kHz float32
+            arr, sr = sf.read(flac_local, dtype="float32")
+            if arr.ndim > 1:
+                arr = arr[:, 0]
+            wav_full = to_mono_16k(arr, int(sr))
+            del arr
+
+            # Build list of all active speech/noise spans across ALL speakers for overlap & crosstalk checks
+            active_spans = [
+                (iv["speaker"], iv["xmin"], iv["xmax"])
+                for iv in intervals
+                if iv["text"] != ""
+            ]
+            spk_group = _aishell4_speaker_group(m_key)
+            raw_ses = f"aishell4:{stem}"
+
+            for idx, iv in enumerate(intervals):
+                text = iv["text"]
+                if not text:
+                    continue
+                spk = iv["speaker"]
+                xmin = float(iv["xmin"])
+                xmax = float(iv["xmax"])
+                dur_s = xmax - xmin
+                raw_spk = f"aishell4:{spk_group}:{spk}"
+
+                # Check overlap with any OTHER speaker during [xmin, xmax] or within 1.5s after xmax
+                has_overlap = False
+                xtalk_after = False
+                for o_spk, o_min, o_max in active_spans:
+                    if o_spk == spk:
+                        continue
+                    if o_min < xmax and o_max > xmin:
+                        has_overlap = True
+                        break
+                    if o_min < xmax + 1.5 and o_max > xmax:
+                        xtalk_after = True
+
+                is_noise = ("<%>" in text) or ("<SIL>" in text)
+                keep = (not has_overlap) and (not is_noise) and (0.5 <= dur_s <= 18.0)
+                if has_overlap:
+                    n_overlap_drop += 1
+                if xtalk_after:
+                    n_xtalk_after += 1
+
+                wav_seg: np.ndarray | None = None
+                if keep:
+                    s0 = max(0, int(round(xmin * SR)))
+                    s1 = min(len(wav_full), int(round(xmax * SR)))
+                    if s1 - s0 >= int(0.5 * SR):
+                        wav_seg = wav_full[s0:s1].copy()
+                        n_kept += 1
+                    else:
+                        keep = False
+
+                out.append(RawUtterance(
+                    utt_id=f"{stem}_{spk}_{idx}",
+                    turn_id=f"{raw_ses}:{spk}:{idx}",
+                    source=repo,
+                    license=lic,
+                    split=role,
+                    raw_session_id=raw_ses,
+                    raw_speaker_id=raw_spk,
+                    language="zh",
+                    start_s=xmin,
+                    end_s=xmax,
+                    text=text,
+                    wav=wav_seg,
+                    keep=keep,
+                    crosstalk_after=xtalk_after,
+                ))
+            del wav_full
+
+    print(
+        f"[prepare] Parsed AISHELL-4: total_raw={len(out)}, kept={n_kept}, "
+        f"overlap_dropped={n_overlap_drop}, crosstalk_after_flagged={n_xtalk_after}",
+        flush=True,
+    )
     return out
 
 
@@ -263,14 +414,17 @@ def extract_smart_turn_clips(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Prepare Phase 1.6 unified single-timeline datasets")
+    parser = argparse.ArgumentParser(description="Prepare Phase 2.0 unified single-timeline datasets (ASCEND + AMI + AISHELL-4)")
     parser.add_argument("--config", type=str, default=None)
-    parser.add_argument("--out-subdir", type=str, default="phase1_6")
-    parser.add_argument("--smart-turn-shards", type=int, default=2)
-    parser.add_argument("--smart-turn-train-per-lang", type=int, default=800)
+    parser.add_argument("--out-subdir", type=str, default="phase2_0")
+    parser.add_argument("--smart-turn-shards", type=int, default=8)
+    parser.add_argument("--smart-turn-train-per-lang", type=int, default=1600)
     parser.add_argument("--smart-turn-test-per-lang", type=int, default=250)
     parser.add_argument("--ascend-train-shards", type=int, default=2)
     parser.add_argument("--ami-max-per-split", type=int, default=800)
+    parser.add_argument("--aishell4-train-meetings", type=int, default=3)
+    parser.add_argument("--aishell4-dev-meetings", type=int, default=2)
+    parser.add_argument("--aishell4-eval-meetings", type=int, default=4)
     args = parser.parse_args()
 
     ensure_dirs()
@@ -289,9 +443,18 @@ def main() -> None:
     st_audit, st_rows, st_ext_test = extract_smart_turn_clips(
         cfg, audio_dir, args.smart_turn_shards, args.smart_turn_train_per_lang, args.smart_turn_test_per_lang
     )
-    raw_utts = parse_ascend_utterances(cfg, train_shards=args.ascend_train_shards) + parse_ami_utterances(cfg, max_per_split=args.ami_max_per_split)
+    raw_utts = (
+        parse_ascend_utterances(cfg, train_shards=args.ascend_train_shards)
+        + parse_ami_utterances(cfg, max_per_split=args.ami_max_per_split)
+        + parse_aishell4_utterances(
+            cfg,
+            train_meetings=args.aishell4_train_meetings,
+            dev_meetings=args.aishell4_dev_meetings,
+            eval_meetings=args.aishell4_eval_meetings,
+        )
+    )
 
-    # Single unified timeline builder for BOTH ASCEND and AMI
+    # Single unified timeline builder for ASCEND + AMI + AISHELL-4 (with raw-adjacency preservation!)
     tl = build_unified_timelines(raw_utts, vad, audio_dir, seed=seed, max_stream_s=20.0)
     real_pauses = tl["pauses"]
     real_clips = tl["clips"]
@@ -310,8 +473,11 @@ def main() -> None:
     )
 
     # Deduplicated complete-turn sampling with transparent overlap & speaker-count disclosure
-    dev_real_pauses, dev_acct = sample_deduplicated_turns(dv_p, {"zh": 160, "en": 120, "zh-en": 120}, seed=seed)
-    eval_real_pauses, eval_acct = sample_deduplicated_turns(ev_p, {"zh": 300, "en": 150, "zh-en": 150}, seed=seed + 1)
+    dev_real_pauses, dev_acct = sample_deduplicated_turns(dv_p, {"zh": 240, "en": 160, "zh-en": 120}, seed=seed)
+    eval_real_pauses, eval_acct = sample_deduplicated_turns(ev_p, {"zh": 400, "en": 200, "zh-en": 150}, seed=seed + 1)
+
+    # Matched-duration hard evaluation set (identical pause duration for pos and neg -> timer gets 0.50 AUC!)
+    eval_hard_matched, hard_summary = build_matched_duration_hard_eval(eval_real_pauses, seed=seed + 2)
 
     # Hard 3-axis isolation verification (ALL 3 axes must pass with 0 overlaps!)
     iso_real = verify_three_axis_isolation(tr_p, dev_real_pauses, eval_real_pauses, strict_all_three=True)
@@ -341,6 +507,7 @@ def main() -> None:
     write_jsonl(out_dir / "train_real_pauses.jsonl", tr_p)
     write_jsonl(out_dir / "dev_real_pauses.jsonl", dev_real_pauses)
     write_jsonl(out_dir / "eval_real_pauses.jsonl", eval_real_pauses)
+    write_jsonl(out_dir / "eval_hard_matched_pauses.jsonl", eval_hard_matched)
     write_jsonl(out_dir / "sessions_train.jsonl", sess_train)
     write_jsonl(out_dir / "sessions_dev.jsonl", sess_dev)
     write_jsonl(out_dir / "sessions_eval.jsonl", sess_eval)
@@ -357,6 +524,7 @@ def main() -> None:
         "smart_turn_audit": st_audit,
         "dev_real_pauses_accounting": dev_acct,
         "eval_real_pauses_accounting": eval_acct,
+        "eval_hard_matched_summary": hard_summary,
         "ext_smart_turn_test_count": len(st_ext_test),
         "train_clips_count": len(tr_c),
         "dev_clips_count": len(dv_c),
@@ -365,6 +533,7 @@ def main() -> None:
     print(f"[prepare] Complete! Manifest written to {ARTIFACTS_DIR / f'data_audit_manifest_{args.out_subdir}.json'}", flush=True)
     print("Stream invariants:", json.dumps(tl["stream_stats"], indent=2), flush=True)
     print("Eval turn accounting:", json.dumps(eval_acct, indent=2), flush=True)
+    print("Matched-duration hard eval:", json.dumps(hard_summary, indent=2), flush=True)
 
 
 if __name__ == "__main__":

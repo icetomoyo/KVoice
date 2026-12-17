@@ -124,7 +124,7 @@ def test_teacher_gate_blocks_uncertified_distillation() -> None:
         ok2, langs2, _ = check_teacher_admission(p)
         assert ok2 is False and len(langs2) == 0
 
-        p.write_text(json.dumps({"shortcut_ablation_passed": True, "eligible_languages": ["zh", "zh-en"]}), encoding="utf-8")
+        p.write_text(json.dumps({"gate_computed_on_split": "dev", "shortcut_ablation_passed": True, "eligible_languages": ["zh", "zh-en"]}), encoding="utf-8")
         ok3, langs3, _ = check_teacher_admission(p)
         assert ok3 is True and langs3 == {"zh", "zh-en"}
 

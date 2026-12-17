@@ -42,6 +42,23 @@ datasets:
     repo: "edinburghcstr/ami"
     revision: "46f28f2503e2ec48f8867a84eef356c70476beab"
     license: "cc-by-4.0"
+  aishell4:
+    repo: "AISHELL/AISHELL-4"
+    revision: "aada72727856313b19d4a030383c426364931dbf"
+    license: "apache-2.0"
+    meetings:
+      train:
+        - "train_S/20200623_S_R001S01C01"
+        - "train_S/20200624_S_R001S03C01"
+        - "train_S/20200701_S_R001S02C01"
+      dev:
+        - "train_M/20200616_M_R001S01C01"
+        - "train_M/20200617_M_R001S08C01"
+      eval:
+        - "test/L_R003S01C02"
+        - "test/L_R004S01C01"
+        - "test/M_R003S01C01"
+        - "test/S_R003S01C01"
 
 route_a:
   base_model: "openai/whisper-tiny"

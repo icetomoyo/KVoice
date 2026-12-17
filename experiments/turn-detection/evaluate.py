@@ -1,14 +1,18 @@
-"""Entrypoint: evaluate.py — Phase 1.6 hardened CPU evaluation.
+"""Entrypoint: evaluate.py — Phase 2.0 hardened CPU evaluation.
 
-Phase 1.6 upgrades:
-1. Adds `Baseline_pure_silence_timer` (no neural model) locked at 5% turn barge-in on dev so every
-   neural model is explicitly compared against a trivial silence timer!
-2. Full-timeline Counterfactual Shortcut Ablations on BOTH positive (`turn_end`) AND negative
-   (`mid_turn`) pauses, replacing pause/tail audio per-20ms-chunk with equal-RMS Gaussian noise and
-   pure zero silence, plus gating `pause_only_no_speech` false-trigger rate!
-3. Strict `raw_session_id` bootstrap clustering + explicit per-language unique speaker disclosure.
-4. Automatically emits `teacher_gate_<subdir>.json` bound to model SHA-256, dataset manifest hash,
-   per-language dev win over A0 & Pure Silence Timer, and full-timeline counterfactual status.
+Phase 2.0 upgrades:
+1. Language-stratified full-timeline Counterfactual Shortcut Ablations (`zh`, `en`, `zh-en` across ALL
+   real sources: ASCEND + AISHELL-4 + AMI).
+2. Matched-duration Hard Eval (`eval_hard_matched_pauses.jsonl`) where positive and negative share
+   identical observed pause durations (pure silence timer = 0.5000 ROC-AUC).
+3. Stage 2 Joint Early-Endpoint + Pure-Timer Fallback evaluation `(min_silence_ms, threshold, max_wait_ms)`
+   locked on DEV at `turn_barge_in_rate <= 5%`, reporting per-language `zh`, `en`, `zh-en`:
+   turn barge-in, P50, P95, mean_wait, early_endpoint_rate, false_merge_rate (both 800ms proxy AND
+   KBot-rhythm-replay 800ms pair_0..7), and single-thread CPU cost!
+4. Hardened Teacher Gate (`teacher_gate_<subdir>.json`):
+   - Strictly computed on DEV (NEVER eval!) with `"gate_computed_on_split": "dev"`.
+   - Eliminates Python `0.0 or default` bug via `val_or()`.
+   - Binds BOTH `teacher_checkpoint_sha256` and `teacher_onnx_sha256`.
 """
 
 from __future__ import annotations
@@ -50,9 +54,11 @@ from kvoice_td.metrics import (
     binary_diagnostics,
     bootstrap_ci_by_session,
     evaluate_pure_silence_timer,
+    select_joint_early_endpoint_policy,
     select_threshold_for_barge_in,
     simulate_policy_on_item,
     sweep_barge_in_latency_curve,
+    val_or,
 )
 from replay import load_bundle_audio
 
@@ -238,17 +244,27 @@ def score_pause_set_streaming(
 def run_full_timeline_counterfactuals(
     scorer: Any,
     is_streaming: bool,
-    eval_rows: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
     locked_threshold: float,
     min_silence_ms: float,
     probe_delays_ms: list[int],
     timeout_ms: float = 2000.0,
-    max_per_class: int = 80,
+    max_per_class_per_lang: int = 30,
+    split_name: str = "eval",
 ) -> dict[str, Any]:
-    """Full-timeline counterfactual ablations on BOTH positive (`turn_end`) AND negative (`mid_turn`) pauses (P0-2)."""
+    """Language-stratified full-timeline counterfactual ablations on BOTH positive (`turn_end`)
+    AND negative (`mid_turn`) pauses across ALL real sources (ASCEND + AISHELL-4 + AMI)."""
     rng = np.random.default_rng(2026)
-    pos_rows = [r for r in eval_rows if r["is_turn_end"] and r["source"] == "CAiRE/ASCEND"][:max_per_class]
-    neg_rows = [r for r in eval_rows if (not r["is_turn_end"]) and r["source"] == "CAiRE/ASCEND"][:max_per_class]
+
+    def pick_balanced(is_end: bool) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for lg in ("zh", "en", "zh-en"):
+            cand = [r for r in rows if bool(r["is_turn_end"]) == is_end and r["language"] == lg]
+            out.extend(cand[:max_per_class_per_lang])
+        return out
+
+    pos_rows = pick_balanced(True)
+    neg_rows = pick_balanced(False)
 
     def eval_variant(r: dict[str, Any], wav_mod: np.ndarray) -> tuple[dict[str, Any], float]:
         sp_end_ms = float(r["speech_end_ms"])
@@ -290,10 +306,9 @@ def run_full_timeline_counterfactuals(
             rep_p = float(max(p_map.values())) if p_map else 0.0
         return simulate_policy_on_item(item, locked_threshold, min_silence_ms, timeout_ms), rep_p
 
-    def run_group(rows: list[dict[str, Any]]) -> dict[str, Any]:
-        orig_sims, gauss_sims, zero_sims = [], [], []
-        abs_dg, abs_dz = [], []
-        for r in rows:
+    def run_group_raw(group_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        recs = []
+        for r in group_rows:
             wav, _ = sf.read(r["audio_path"], dtype="float32")
             if wav.ndim > 1:
                 wav = wav.mean(axis=-1)
@@ -304,23 +319,24 @@ def run_full_timeline_counterfactuals(
             wav_g = replace_segment_per_chunk_gaussian(wav, s0, s1, rng)
             wav_z = wav.copy()
             wav_z[s0:s1] = 0.0
-
             so, po = eval_variant(r, wav)
             sg, pg = eval_variant(r, wav_g)
             sz, pz = eval_variant(r, wav_z)
-            orig_sims.append(so)
-            gauss_sims.append(sg)
-            zero_sims.append(sz)
-            abs_dg.append(abs(pg - po))
-            abs_dz.append(abs(pz - po))
+            recs.append({
+                "language": r["language"],
+                "so": so, "sg": sg, "sz": sz,
+                "abs_dg": abs(pg - po), "abs_dz": abs(pz - po),
+            })
+        return recs
 
-        mo = aggregate_metrics(orig_sims, timeout_ms=timeout_ms)
-        mg = aggregate_metrics(gauss_sims, timeout_ms=timeout_ms)
-        mz = aggregate_metrics(zero_sims, timeout_ms=timeout_ms)
-        dg = np.asarray(abs_dg, dtype=np.float64)
-        dz = np.asarray(abs_dz, dtype=np.float64)
+    def summarize_group(recs: list[dict[str, Any]]) -> dict[str, Any]:
+        mo = aggregate_metrics([x["so"] for x in recs], timeout_ms=timeout_ms)
+        mg = aggregate_metrics([x["sg"] for x in recs], timeout_ms=timeout_ms)
+        mz = aggregate_metrics([x["sz"] for x in recs], timeout_ms=timeout_ms)
+        dg = np.asarray([x["abs_dg"] for x in recs], dtype=np.float64)
+        dz = np.asarray([x["abs_dz"] for x in recs], dtype=np.float64)
         return {
-            "n_samples": len(orig_sims),
+            "n_samples": len(recs),
             "orig": mo,
             "equal_energy_gaussian": mg,
             "pure_zero_silence": mz,
@@ -330,60 +346,234 @@ def run_full_timeline_counterfactuals(
             "per_sample_abs_delta_zero_p95": round(float(np.percentile(dz, 95)), 4) if len(dz) else None,
         }
 
-    pos_res = run_group(pos_rows)
-    neg_res = run_group(neg_rows)
+    pos_raw = run_group_raw(pos_rows)
+    neg_raw = run_group_raw(neg_rows)
 
-    # Pause-only (ZERO speech!) gate on 30 pure silence / room-tone clips of 1.5s
-    pause_only_triggers = 0
-    pause_only_ps = []
-    for r in pos_rows[:30]:
+    # Pause-only (ZERO speech!) gate balanced across languages
+    po_recs: list[tuple[str, bool, float]] = []
+    for lg in ("zh", "en", "zh-en"):
+        lg_pos = [r for r in pos_rows if r["language"] == lg][:10]
+        for r in lg_pos:
+            wav, _ = sf.read(r["audio_path"], dtype="float32")
+            if wav.ndim > 1:
+                wav = wav.mean(axis=-1)
+            s0 = max(0, int(float(r["speech_end_ms"]) * SR / 1000.0))
+            s1 = min(len(wav), s0 + int(1.5 * SR))
+            w_ponly = np.zeros_like(wav)
+            w_ponly[s0:s1] = wav[s0:s1]
+            sim_p, rep_p = eval_variant(r, w_ponly)
+            po_recs.append((lg, sim_p["triggered_by"] == "model", rep_p))
+
+    def compute_gate(p_sub: list[dict[str, Any]], n_sub: list[dict[str, Any]], po_sub: list[tuple[str, bool, float]]) -> dict[str, Any]:
+        p_res = summarize_group(p_sub)
+        n_res = summarize_group(n_sub)
+        po_rate = sum(1 for x in po_sub if x[1]) / max(len(po_sub), 1)
+        pos_trig_orig = 1.0 - val_or(p_res["orig"]["missed_end_rate"], 0.0)
+        pos_trig_gauss = 1.0 - val_or(p_res["equal_energy_gaussian"]["missed_end_rate"], 0.0)
+        pos_p95_shift = abs(
+            val_or(p_res["equal_energy_gaussian"]["latency_p95_ms"], 0.0)
+            - val_or(p_res["orig"]["latency_p95_ms"], 0.0)
+        )
+        neg_br_shift = abs(
+            val_or(n_res["equal_energy_gaussian"]["turn_barge_in_rate"], 0.0)
+            - val_or(n_res["orig"]["turn_barge_in_rate"], 0.0)
+        )
+        pos_p95_dp = val_or(p_res["per_sample_abs_delta_gaussian_p95"], 1.0)
+        neg_p95_dp = val_or(n_res["per_sample_abs_delta_gaussian_p95"], 1.0)
+        passed = (
+            abs(pos_trig_gauss - pos_trig_orig) <= 0.05
+            and pos_p95_shift <= 150.0
+            and neg_br_shift <= 0.05
+            and pos_p95_dp <= 0.15
+            and neg_p95_dp <= 0.15
+            and po_rate <= 0.10
+        )
+        return {
+            "positive_turn_end": p_res,
+            "negative_mid_turn": n_res,
+            "pause_only_no_speech": {
+                "n_samples": len(po_sub),
+                "false_model_trigger_rate": round(po_rate, 4),
+                "mean_max_p_end": round(float(np.mean([x[2] for x in po_sub])), 4) if po_sub else None,
+            },
+            "gate_checks": {
+                "pos_trigger_rate_delta": round(pos_trig_gauss - pos_trig_orig, 4),
+                "pos_p95_latency_shift_ms": round(pos_p95_shift, 1),
+                "neg_turn_barge_in_delta": round(neg_br_shift, 4),
+                "pos_per_sample_p95_abs_delta": pos_p95_dp,
+                "neg_per_sample_p95_abs_delta": neg_p95_dp,
+                "pause_only_false_trigger_rate": round(po_rate, 4),
+            },
+            "passed": passed,
+        }
+
+    overall = compute_gate(pos_raw, neg_raw, po_recs)
+    by_lang: dict[str, Any] = {}
+    for lg in ("zh", "en", "zh-en"):
+        ps = [x for x in pos_raw if x["language"] == lg]
+        ns = [x for x in neg_raw if x["language"] == lg]
+        pos_o = [x for x in po_recs if x[0] == lg]
+        if ps and ns:
+            by_lang[lg] = compute_gate(ps, ns, pos_o)
+
+    return {
+        "computed_on_split": split_name,
+        "positive_turn_end": overall["positive_turn_end"],
+        "negative_mid_turn": overall["negative_mid_turn"],
+        "pause_only_no_speech": overall["pause_only_no_speech"],
+        "gate_checks": overall["gate_checks"],
+        "by_language": by_lang,
+        "full_timeline_counterfactual_passed": overall["passed"],
+    }
+
+
+def precompute_hard_features(rows: list[dict[str, Any]], fe: RouteAFeatureExtractor) -> dict[str, np.ndarray]:
+    cache: dict[str, np.ndarray] = {}
+    for r in rows:
         wav, _ = sf.read(r["audio_path"], dtype="float32")
         if wav.ndim > 1:
             wav = wav.mean(axis=-1)
-        s0 = max(0, int(float(r["speech_end_ms"]) * SR / 1000.0))
-        s1 = min(len(wav), s0 + int(1.5 * SR))
-        w_ponly = np.zeros_like(wav)
-        w_ponly[s0:s1] = wav[s0:s1]
-        sim_p, rep_p = eval_variant(r, w_ponly)
-        if sim_p["triggered_by"] == "model":
-            pause_only_triggers += 1
-        pause_only_ps.append(rep_p)
-    po_rate = pause_only_triggers / max(len(pause_only_ps), 1)
+        cut_ms = float(r["speech_end_ms"]) + float(r["matched_probe_ms"])
+        cut_s = min(len(wav), int(round(cut_ms * SR / 1000.0)))
+        if cut_s < int(0.15 * SR):
+            continue
+        cache[r["hard_sample_id"]] = np.expand_dims(fe(wav[:cut_s]), axis=0)
+    return cache
 
-    # Explicit full-timeline pass criteria
-    pos_trig_orig = 1.0 - (pos_res["orig"]["missed_end_rate"] or 0.0)
-    pos_trig_gauss = 1.0 - (pos_res["equal_energy_gaussian"]["missed_end_rate"] or 0.0)
-    pos_p95_shift = abs((pos_res["equal_energy_gaussian"]["latency_p95_ms"] or 0.0) - (pos_res["orig"]["latency_p95_ms"] or 0.0))
-    neg_br_shift = abs((neg_res["equal_energy_gaussian"]["turn_barge_in_rate"] or 0.0) - (neg_res["orig"]["turn_barge_in_rate"] or 0.0))
-    pos_p95_dp = pos_res["per_sample_abs_delta_gaussian_p95"] or 1.0
-    neg_p95_dp = neg_res["per_sample_abs_delta_gaussian_p95"] or 1.0
 
-    passed = (
-        abs(pos_trig_gauss - pos_trig_orig) <= 0.05
-        and pos_p95_shift <= 150.0
-        and neg_br_shift <= 0.05
-        and pos_p95_dp <= 0.15
-        and neg_p95_dp <= 0.15
-        and po_rate <= 0.10
-    )
+def eval_matched_duration_hard_set(
+    scorer: Any | None,
+    is_streaming: bool,
+    hard_rows: list[dict[str, Any]],
+    hard_a_cache: dict[str, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Evaluate on matched-duration hard set where pos & neg share IDENTICAL `matched_probe_ms`.
+    Pass `scorer=None` for the Pure Silence Timer baseline (which scores by silence duration alone -> 0.50 AUC!).
+    """
+    if not hard_rows:
+        return {}
+    probs, labels, langs, bins = [], [], [], []
+    for r in hard_rows:
+        m_ms = float(r["matched_probe_ms"])
+        if scorer is None:
+            p = min(1.0, m_ms / 1500.0)
+        elif (not is_streaming) and hard_a_cache is not None and r["hard_sample_id"] in hard_a_cache:
+            feat = hard_a_cache[r["hard_sample_id"]]
+            p = float(np.asarray(scorer.session.run(None, {scorer.input_name: feat})[0]).reshape(-1)[0])
+        else:
+            wav, _ = sf.read(r["audio_path"], dtype="float32")
+            if wav.ndim > 1:
+                wav = wav.mean(axis=-1)
+            sp_end_ms = float(r["speech_end_ms"])
+            cut_ms = sp_end_ms + m_ms
+            cut_s = min(len(wav), int(round(cut_ms * SR / 1000.0)))
+            if cut_s < int(0.15 * SR):
+                continue
+            w_cut = wav[:cut_s]
+            if is_streaming:
+                rem = len(w_cut) % ROUTE_B_FRAME
+                if rem:
+                    w_cut = np.pad(w_cut, (0, ROUTE_B_FRAME - rem))
+                _, ps, _ = scorer.run_stream(w_cut)
+                p = float(ps[-1]) if len(ps) else 0.5
+            else:
+                p = float(scorer.score_prefix(w_cut, audio_through_ms=cut_ms).p_end)
+        probs.append(p)
+        labels.append(1 if r["is_turn_end"] else 0)
+        langs.append(r["language"])
+        bins.append(r["duration_bin"])
+
+    p_arr = np.asarray(probs, dtype=np.float64)
+    y_arr = np.asarray(labels, dtype=np.int64)
+
+    def diag_with_tpr5(pa: np.ndarray, ya: np.ndarray) -> dict[str, Any]:
+        d = binary_diagnostics(pa, ya, threshold=0.5)
+        negs = pa[ya == 0]
+        poss = pa[ya == 1]
+        if len(negs) and len(poss):
+            thr5 = float(np.percentile(negs, 95))
+            d["tpr_at_5pct_fpr"] = round(float(np.mean(poss > thr5)), 4)
+        return d
+
+    out: dict[str, Any] = {
+        "overall": diag_with_tpr5(p_arr, y_arr),
+        "by_language": {},
+        "by_duration_bin": {},
+    }
+    for lg in ("zh", "en", "zh-en"):
+        m = np.array([x == lg for x in langs])
+        if np.any(m):
+            out["by_language"][lg] = diag_with_tpr5(p_arr[m], y_arr[m])
+    for bn in sorted(set(bins)):
+        m = np.array([x == bn for x in bins])
+        if np.any(m):
+            out["by_duration_bin"][bn] = diag_with_tpr5(p_arr[m], y_arr[m])
+    return out
+
+
+def eval_replay_pair_false_merge(
+    scorer: Any | None,
+    is_streaming: bool,
+    cmds: list[np.ndarray],
+    threshold: float,
+    min_silence_ms: float,
+    max_wait_ms: float,
+    probe_delays_ms: list[int],
+    gap_ms: float = 800.0,
+) -> dict[str, Any]:
+    """Measure real false-merge rate on KBot-rhythm-replay `pair_0..7` (2 independent commands separated by 800ms)."""
+    n_pairs = min(8, len(cmds) // 2)
+    merged = 0
+    lats: list[float] = []
+    for i in range(n_pairs):
+        cmd1 = cmds[2 * i]
+        sp_end_ms = len(cmd1) / SR * 1000.0
+        gap_n = int(round(gap_ms * SR / 1000.0))
+        wav_prefix = np.concatenate([cmd1, np.zeros(gap_n, dtype=np.float32)])
+        if scorer is None:
+            trig_ms = max_wait_ms + 32.0
+            lat = trig_ms if trig_ms < gap_ms else None
+        elif is_streaming:
+            rem = len(wav_prefix) % ROUTE_B_FRAME
+            if rem:
+                wav_prefix = np.pad(wav_prefix, (0, ROUTE_B_FRAME - rem))
+            t_ms, ps, step_l = scorer.run_stream(wav_prefix)
+            d_list = [float(t - sp_end_ms) for t in t_ms if t >= sp_end_ms]
+            p_list = [float(p) for t, p in zip(t_ms, ps) if t >= sp_end_ms]
+            item = PauseEvalItem(
+                f"pair_{i}", f"pair_{i}", "replay", "tts", "zh", "pair_800ms", True,
+                sp_end_ms, gap_ms, {}, {}, d_list, p_list, float(np.median(step_l)) if step_l else 0.0, 32.0,
+                next_independent_cmd_gap_ms=gap_ms,
+            )
+            sim = simulate_policy_on_item(item, threshold, min_silence_ms, max_wait_ms)
+            lat = sim["latency_ms"]
+        else:
+            p_map, l_map = {}, {}
+            for d_ms in probe_delays_ms:
+                if d_ms >= gap_ms:
+                    continue
+                cut = min(len(wav_prefix), int(round((sp_end_ms + d_ms) * SR / 1000.0)))
+                sc = scorer.score_prefix(wav_prefix[:cut], audio_through_ms=sp_end_ms + d_ms)
+                p_map[d_ms] = sc.p_end
+                l_map[d_ms] = sc.latency_ms
+            item = PauseEvalItem(
+                f"pair_{i}", f"pair_{i}", "replay", "tts", "zh", "pair_800ms", True,
+                sp_end_ms, gap_ms, p_map, l_map, vad_lag_ms=32.0, next_independent_cmd_gap_ms=gap_ms,
+            )
+            sim = simulate_policy_on_item(item, threshold, min_silence_ms, max_wait_ms)
+            lat = sim["latency_ms"]
+
+        is_merged = (lat is None) or (lat >= gap_ms)
+        if is_merged:
+            merged += 1
+        lats.append(float(lat) if lat is not None else float(max_wait_ms + 32.0))
 
     return {
-        "positive_turn_end": pos_res,
-        "negative_mid_turn": neg_res,
-        "pause_only_no_speech": {
-            "n_samples": len(pause_only_ps),
-            "false_model_trigger_rate": round(po_rate, 4),
-            "mean_max_p_end": round(float(np.mean(pause_only_ps)), 4) if pause_only_ps else None,
-        },
-        "gate_checks": {
-            "pos_trigger_rate_delta": round(pos_trig_gauss - pos_trig_orig, 4),
-            "pos_p95_latency_shift_ms": round(pos_p95_shift, 1),
-            "neg_turn_barge_in_delta": round(neg_br_shift, 4),
-            "pos_per_sample_p95_abs_delta": pos_p95_dp,
-            "neg_per_sample_p95_abs_delta": neg_p95_dp,
-            "pause_only_false_trigger_rate": round(po_rate, 4),
-        },
-        "full_timeline_counterfactual_passed": passed,
+        "n_pairs": n_pairs,
+        "gap_ms": gap_ms,
+        "false_merge_count": merged,
+        "false_merge_rate": round(merged / max(n_pairs, 1), 4),
+        "p50_decision_ms": round(float(np.percentile(lats, 50)), 1) if lats else None,
     }
 
 
@@ -449,24 +639,29 @@ def eval_synthetic_regression(scorer: Any, is_streaming: bool, cmds: list[np.nda
 def evaluate_model_entry(
     name: str,
     model_sha256: str,
+    source_ckpt_sha256: str | None,
     scorer: Any,
     is_streaming: bool,
     dev_rows: list[dict[str, Any]],
     eval_rows: list[dict[str, Any]],
+    hard_rows: list[dict[str, Any]],
     ext_test_rows: list[dict[str, Any]],
     cfg: dict[str, Any],
     size_mb: float,
     dev_a_cache: dict[tuple[str, int], np.ndarray],
     eval_a_cache: dict[tuple[str, int], np.ndarray],
+    hard_a_cache: dict[str, np.ndarray],
     ext_a_cache: dict[str, np.ndarray],
     mean_fe_ms: float,
     eval_audio_s: float,
     cmds: list[np.ndarray],
     parts: list[np.ndarray],
+    run_dev_cf_for_gate: bool = False,
 ) -> dict[str, Any]:
     probe_delays = cfg["route_a"]["pause_eval_points_ms"]
     target_br = cfg["evaluation"]["target_barge_in_rate"]
     timeout_ms = cfg["evaluation"]["silence_timeout_ms"]
+    bs_n = cfg["evaluation"]["bootstrap_resamples"]
 
     t_start = time.perf_counter()
     print(f"[evaluate] Running {name} ({'streaming' if is_streaming else 'on-demand'}, {size_mb:.2f} MB) ...", flush=True)
@@ -477,13 +672,13 @@ def evaluate_model_entry(
         dev_items, _ = score_pause_set_route_a_cached(scorer, dev_rows, probe_delays, dev_a_cache, mean_fe_ms, 1.0)
         eval_items, cpu_bench = score_pause_set_route_a_cached(scorer, eval_rows, probe_delays, eval_a_cache, mean_fe_ms, eval_audio_s)
 
+    # 1) Fixed-timeout (2000ms) policy lock (backward comparable with Phase 1.6)
     locked = select_threshold_for_barge_in(
         dev_items, target_barge_in=target_br, min_silence_candidates_ms=[200.0, 350.0, 550.0], timeout_ms=timeout_ms
     )
     thr = locked["threshold"]
     min_sil = locked["min_silence_ms"]
 
-    # Dev per-language metrics (needed for automatic B2 teacher certification!)
     dev_sim = [simulate_policy_on_item(it, thr, min_sil, timeout_ms) for it in dev_items]
     dev_by_lang = {
         lg: aggregate_metrics([r for r in dev_sim if r["language"] == lg], timeout_ms=timeout_ms)
@@ -493,7 +688,7 @@ def evaluate_model_entry(
 
     eval_sim = [simulate_policy_on_item(it, thr, min_sil, timeout_ms) for it in eval_items]
     eval_overall = aggregate_metrics(eval_sim, timeout_ms=timeout_ms)
-    eval_ci = bootstrap_ci_by_session(eval_sim, n_resamples=cfg["evaluation"]["bootstrap_resamples"], timeout_ms=timeout_ms)
+    eval_ci = bootstrap_ci_by_session(eval_sim, n_resamples=bs_n, timeout_ms=timeout_ms)
 
     by_lang: dict[str, Any] = {}
     for lg in ("zh", "en", "zh-en"):
@@ -501,7 +696,7 @@ def evaluate_model_entry(
         if sub:
             by_lang[lg] = {
                 "metrics": aggregate_metrics(sub, timeout_ms=timeout_ms),
-                "ci95": bootstrap_ci_by_session(sub, n_resamples=cfg["evaluation"]["bootstrap_resamples"], timeout_ms=timeout_ms),
+                "ci95": bootstrap_ci_by_session(sub, n_resamples=bs_n, timeout_ms=timeout_ms),
                 "unique_speakers": len({r["raw_speaker_id"] for r in eval_rows if r["language"] == lg}),
             }
 
@@ -511,26 +706,70 @@ def evaluate_model_entry(
         for src in sorted(set(src_map.values()))
     }
 
+    # 2) Stage 2: Joint Early-Endpoint + Pure-Timer Fallback `(min_silence_ms, threshold, max_wait_ms)` locked on DEV!
+    #    Report BOTH P95-first AND Mean-Wait-first objectives (full Pareto trade-off!)
+    def _eval_joint(obj_name: str) -> dict[str, Any]:
+        jl = select_joint_early_endpoint_policy(
+            dev_items,
+            target_barge_in=target_br,
+            min_silence_candidates_ms=[200.0, 350.0, 550.0],
+            max_wait_candidates_ms=[600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0, 1200.0, 1500.0, 2000.0],
+            objective=obj_name,
+        )
+        jt, js, jmw = jl["threshold"], jl["min_silence_ms"], jl["max_wait_ms"]
+        jes = [simulate_policy_on_item(it, jt, js, jmw) for it in eval_items]
+        jds = [simulate_policy_on_item(it, jt, js, jmw) for it in dev_items]
+        jbl = {}
+        for lg in ("zh", "en", "zh-en"):
+            sub = [r for r in jes if r["language"] == lg]
+            if sub:
+                jbl[lg] = {
+                    "metrics": aggregate_metrics(sub, timeout_ms=jmw),
+                    "ci95": bootstrap_ci_by_session(sub, n_resamples=bs_n, timeout_ms=jmw),
+                    "unique_speakers": len({r["raw_speaker_id"] for r in eval_rows if r["language"] == lg}),
+                }
+        return {
+            "dev_locked_policy": jl,
+            "dev_by_language": {
+                lg: aggregate_metrics([r for r in jds if r["language"] == lg], timeout_ms=jmw)
+                for lg in ("zh", "en", "zh-en") if any(r["language"] == lg for r in jds)
+            },
+            "eval_overall": aggregate_metrics(jes, timeout_ms=jmw),
+            "eval_overall_ci95": bootstrap_ci_by_session(jes, n_resamples=bs_n, timeout_ms=jmw),
+            "eval_by_language": jbl,
+            "replay_pair_800ms_false_merge": eval_replay_pair_false_merge(scorer, is_streaming, cmds, jt, js, jmw, probe_delays, gap_ms=800.0),
+        }
+
+    joint_p95 = _eval_joint("p95_first")
+    joint_mean = _eval_joint("mean_wait_first")
+
     curve = sweep_barge_in_latency_curve(eval_items, min_silence_ms=min_sil, timeout_ms=timeout_ms)
+    hard_metrics = eval_matched_duration_hard_set(scorer, is_streaming, hard_rows, hard_a_cache=hard_a_cache)
     ext_metrics = eval_external_clips(scorer, ext_test_rows, is_streaming=is_streaming, ext_feat_cache=ext_a_cache)
     synth_reg = eval_synthetic_regression(scorer, is_streaming, cmds, parts)
-    cf = run_full_timeline_counterfactuals(scorer, is_streaming, eval_rows, thr, min_sil, probe_delays, timeout_ms)
+    cf_eval = run_full_timeline_counterfactuals(scorer, is_streaming, eval_rows, thr, min_sil, probe_delays, timeout_ms, max_per_class_per_lang=20, split_name="eval")
+    cf_dev = (
+        run_full_timeline_counterfactuals(scorer, is_streaming, dev_rows, thr, min_sil, probe_delays, timeout_ms, max_per_class_per_lang=20, split_name="dev")
+        if run_dev_cf_for_gate else None
+    )
 
     dt = time.perf_counter() - t_start
-    gc = cf["gate_checks"]
+    h_auc = hard_metrics.get("overall", {}).get("roc_auc")
+    jm_ov = joint_mean["eval_overall"]
+    jm_lp = joint_mean["dev_locked_policy"]
     print(
-        f"  -> ({dt:.1f}s) dev5%={locked['reachable']} (thr={thr}, sil={min_sil}ms) | "
-        f"EVAL turn_br={eval_overall['turn_barge_in_rate']} P50={eval_overall['latency_p50_ms']}ms P95={eval_overall['latency_p95_ms']}ms | "
-        f"EXT zh={ext_metrics.get('zh', {}).get('roc_auc')} en={ext_metrics.get('en', {}).get('roc_auc')} | "
-        f"CF_FULL pass={cf['full_timeline_counterfactual_passed']} "
-        f"(pos_d={gc['pos_trigger_rate_delta']}, pos_p95_shift={gc['pos_p95_latency_shift_ms']}ms, "
-        f"neg_d={gc['neg_turn_barge_in_delta']}, pause_only={gc['pause_only_false_trigger_rate']})",
+        f"  -> ({dt:.1f}s) MEAN_OPT(sil={jm_lp['min_silence_ms']},thr={jm_lp['threshold']},mw={jm_lp['max_wait_ms']}ms): "
+        f"br={jm_ov['turn_barge_in_rate']} P50={jm_ov['latency_p50_ms']} P95={jm_ov['latency_p95_ms']} "
+        f"mean={jm_ov['mean_wait_ms']} early={jm_ov['early_endpoint_rate']} fm800={jm_ov['false_merge_rate_at_800ms_gap']} "
+        f"pair_fm={joint_mean['replay_pair_800ms_false_merge']['false_merge_rate']} | HARD_AUC={h_auc} | "
+        f"CF_EVAL pass={cf_eval['full_timeline_counterfactual_passed']}",
         flush=True,
     )
 
     return {
         "name": name,
         "model_sha256": model_sha256,
+        "source_checkpoint_sha256": source_ckpt_sha256,
         "mode": "streaming" if is_streaming else "on_demand",
         "model_size_mb": round(size_mb, 3),
         "dev_locked_policy": locked,
@@ -539,21 +778,29 @@ def evaluate_model_entry(
         "eval_overall_ci95": eval_ci,
         "eval_by_language": by_lang,
         "eval_by_source": by_source,
+        "joint_early_endpoint_fallback": joint_p95,
+        "joint_early_endpoint_mean_opt": joint_mean,
+        "eval_hard_matched_duration": hard_metrics,
         "eval_curve": curve,
         "external_smart_turn_test": ext_metrics,
         "synthetic_regression_200ms": synth_reg,
-        "full_timeline_counterfactuals": cf,
+        "full_timeline_counterfactuals": cf_eval,
+        "dev_counterfactuals_for_teacher_gate": cf_dev,
         "cpu_benchmark": cpu_bench,
     }
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Phase 1.6 hardened CPU evaluation + Pure Silence Timer + Full Counterfactuals")
+    parser = argparse.ArgumentParser(description="Phase 2.0 hardened CPU evaluation + Joint Timer Fallback + Hard Matched Eval")
     parser.add_argument("--config", type=str, default=None)
-    parser.add_argument("--data-subdir", type=str, default="phase1_6")
-    parser.add_argument("--export-manifest", type=str, default="export_manifest_phase1_6.json")
-    parser.add_argument("--out-name", type=str, default="phase1_6_evaluation_report.json")
+    parser.add_argument("--data-subdir", type=str, default="phase2_0")
+    parser.add_argument("--export-manifest", type=str, default="export_manifest_phase2_0.json")
+    parser.add_argument("--out-name", type=str, default="phase2_0_evaluation_report.json")
     parser.add_argument("--threads", type=int, default=1)
+    parser.add_argument("--extra-model", type=str, nargs="*", default=[], help="Extra models: name|route(a|b)|onnx_path[|ckpt_path]")
+    parser.add_argument("--skip-export-manifest", action="store_true", help="Evaluate only baselines + --extra-model (for Stage 2)")
+    parser.add_argument("--skip-export-keys", type=str, nargs="*", default=[], help="Optional export keys to skip (e.g. route_a_head)")
+    parser.add_argument("--route-b-fp32-only", action="store_true", help="Only evaluate FP32 for Route B manifest entries")
     args = parser.parse_args()
 
     torch.set_num_threads(args.threads)
@@ -567,8 +814,11 @@ def main() -> None:
     d_dir = DATA_DIR / args.data_subdir
     dev_rows = read_jsonl(d_dir / "dev_real_pauses.jsonl")
     eval_rows = read_jsonl(d_dir / "eval_real_pauses.jsonl")
+    hard_path = d_dir / "eval_hard_matched_pauses.jsonl"
+    hard_rows = read_jsonl(hard_path) if hard_path.exists() else []
     ext_rows = read_jsonl(d_dir / "ext_smart_turn_test.jsonl")
     cmds, parts, _, _ = load_bundle_audio(CACHE_DIR / "replay_bundle")
+    probe_delays = cfg["route_a"]["pause_eval_points_ms"]
 
     # 1. Pure Silence Timer Baseline (zero neural compute!)
     dev_timer_items = [
@@ -594,55 +844,84 @@ def main() -> None:
         timeout_ms=cfg["evaluation"]["silence_timeout_ms"],
         bootstrap_resamples=cfg["evaluation"]["bootstrap_resamples"],
     )
+    timer_res["eval_hard_matched_duration"] = eval_matched_duration_hard_set(None, False, hard_rows)
+    timer_res["replay_pair_800ms_false_merge"] = eval_replay_pair_false_merge(
+        None, False, cmds, 1.0, 0.0, float(timer_res["dev_locked_policy"]["wait_ms"]), probe_delays, gap_ms=800.0
+    )
     print(
         f"[evaluate] Pure Silence Timer: dev_wait={timer_res['dev_locked_policy']['wait_ms']}ms (+32ms VAD) | "
         f"EVAL turn_br={timer_res['eval_overall']['turn_barge_in_rate']} "
-        f"P50={timer_res['eval_overall']['latency_p50_ms']}ms P95={timer_res['eval_overall']['latency_p95_ms']}ms",
+        f"P50={timer_res['eval_overall']['latency_p50_ms']}ms P95={timer_res['eval_overall']['latency_p95_ms']}ms "
+        f"fm800={timer_res['eval_overall']['false_merge_rate_at_800ms_gap']} "
+        f"pair_fm={timer_res['replay_pair_800ms_false_merge']['false_merge_rate']} | "
+        f"HARD_AUC={timer_res['eval_hard_matched_duration'].get('overall', {}).get('roc_auc')}",
         flush=True,
     )
 
     print("[evaluate] Precomputing Route A Whisper features once (single-thread CPU) ...", flush=True)
     fe = RouteAFeatureExtractor(chunk_length=cfg["route_a"]["window_seconds"])
-    probe_delays = cfg["route_a"]["pause_eval_points_ms"]
     dev_a_cache, _, _ = precompute_route_a_features(dev_rows, probe_delays, fe)
     eval_a_cache, mean_fe_ms, eval_audio_s = precompute_route_a_features(eval_rows, probe_delays, fe)
+    hard_a_cache = precompute_hard_features(hard_rows, fe)
     ext_a_cache = precompute_clip_features(ext_rows, fe)
-    print(f"[evaluate] Precomputed features: dev={len(dev_a_cache)}, eval={len(eval_a_cache)}, ext={len(ext_a_cache)} (mean FE={mean_fe_ms:.2f} ms)", flush=True)
+    print(f"[evaluate] Precomputed features: dev={len(dev_a_cache)}, eval={len(eval_a_cache)}, hard={len(hard_a_cache)}, ext={len(ext_a_cache)} (mean FE={mean_fe_ms:.2f} ms)", flush=True)
 
     base_dir = MODELS_DIR / "baselines"
     export_manifest_path = ARTIFACTS_DIR / args.export_manifest
-    exports = read_json(export_manifest_path)["exports"] if export_manifest_path.exists() else {}
+    exports = {} if args.skip_export_manifest else (read_json(export_manifest_path)["exports"] if export_manifest_path.exists() else {})
 
     a0_p = base_dir / "smart-turn-v3.2-cpu.onnx"
     b0_p = base_dir / "cuelight-nano-int8.onnx"
-    candidates: list[tuple[str, str, Any, bool, float]] = [
-        ("A0_smart_turn_v3.2_cpu_int8", sha256_file(a0_p), SmartTurnOnnxScorer(a0_p, "smart-turn-v3.2-cpu", threads=args.threads), False, a0_p.stat().st_size / (1024**2)),
-        ("B0_cuelight_nano_en_int8", sha256_file(b0_p), CueLightNanoOnnxScorer(b0_p, base_dir / "cuelight-nano-int8.json", "cuelight-nano-en-int8", threads=args.threads), True, b0_p.stat().st_size / (1024**2)),
+    # Tuple: (name, onnx_sha, ckpt_sha, scorer, is_streaming, size_mb, run_dev_cf_for_gate)
+    candidates: list[tuple[str, str, str | None, Any, bool, float, bool]] = [
+        ("A0_smart_turn_v3.2_cpu_int8", sha256_file(a0_p), None, SmartTurnOnnxScorer(a0_p, "smart-turn-v3.2-cpu", threads=args.threads), False, a0_p.stat().st_size / (1024**2), False),
+        ("B0_cuelight_nano_en_int8", sha256_file(b0_p), None, CueLightNanoOnnxScorer(b0_p, base_dir / "cuelight-nano-int8.json", "cuelight-nano-en-int8", threads=args.threads), True, b0_p.stat().st_size / (1024**2), False),
     ]
 
-    for key in ("route_a_head", "route_a_unfreeze"):
-        if key in exports:
-            m = exports[key]
+    skip_keys = set(args.skip_export_keys)
+    for mkey, m in exports.items():
+        if mkey in skip_keys:
+            continue
+        ckpt_sha = m.get("source_checkpoint_sha256")
+        if ckpt_sha is None and m.get("source_checkpoint") and Path(m["source_checkpoint"]).exists():
+            ckpt_sha = sha256_file(m["source_checkpoint"])
+        if m.get("route") == "A":
             for prec in ("fp32", "int8_dyn"):
                 if prec in m["files"]:
                     p = Path(m["files"][prec]["path"])
                     if p.exists():
-                        candidates.append((f"{key}_{prec}", m["files"][prec]["sha256"], SmartTurnOnnxScorer(p, f"{m['model_version']}-{prec}", threads=args.threads), False, m["files"][prec]["size_mb"]))
+                        is_teacher_cand = (mkey == "route_a_unfreeze" and prec == "fp32")
+                        candidates.append((f"{mkey}_{prec}", m["files"][prec]["sha256"], ckpt_sha, SmartTurnOnnxScorer(p, f"{m['model_version']}-{prec}", threads=args.threads), False, m["files"][prec]["size_mb"], is_teacher_cand))
+        elif m.get("route") == "B":
+            precs = ("fp32",) if args.route_b_fp32_only else ("fp32", "int8")
+            for prec in precs:
+                if prec in m["files"]:
+                    p = Path(m["files"][prec]["path"])
+                    if p.exists():
+                        candidates.append((f"{mkey}_{prec}", m["files"][prec]["sha256"], ckpt_sha, RouteBOnnxScorer(p, f"{m['model_version']}-{prec}", hidden_dim=cfg["route_b"]["hidden_dim"], threads=args.threads), True, m["files"][prec]["size_mb"], False))
 
-    if "route_b1_pure" in exports:
-        m = exports["route_b1_pure"]
-        for prec in ("fp32", "int8"):
-            if prec in m["files"]:
-                p = Path(m["files"][prec]["path"])
-                if p.exists():
-                    candidates.append((f"route_b1_pure_{prec}", m["files"][prec]["sha256"], RouteBOnnxScorer(p, f"{m['model_version']}-{prec}", hidden_dim=cfg["route_b"]["hidden_dim"], threads=args.threads), True, m["files"][prec]["size_mb"]))
+    for spec in args.extra_model:
+        parts_s = spec.split("|")
+        if len(parts_s) < 3:
+            continue
+        ename, eroute, epath = parts_s[0], parts_s[1].lower(), Path(parts_s[2])
+        eckpt = Path(parts_s[3]) if len(parts_s) >= 4 and parts_s[3] else None
+        if not epath.exists():
+            continue
+        ck_sha = sha256_file(eckpt) if (eckpt and eckpt.exists()) else None
+        sz = epath.stat().st_size / (1024**2)
+        if eroute == "a":
+            candidates.append((ename, sha256_file(epath), ck_sha, SmartTurnOnnxScorer(epath, ename, threads=args.threads), False, sz, False))
+        elif eroute == "b":
+            candidates.append((ename, sha256_file(epath), ck_sha, RouteBOnnxScorer(epath, ename, hidden_dim=cfg["route_b"]["hidden_dim"], threads=args.threads), True, sz, False))
 
     results = []
     out_path = ARTIFACTS_DIR / args.out_name
-    for name, msha, scorer, is_str, sz in candidates:
+    for name, msha, cksha, scorer, is_str, sz, do_dev_cf in candidates:
         res = evaluate_model_entry(
-            name, msha, scorer, is_str, dev_rows, eval_rows, ext_rows, cfg, sz,
-            dev_a_cache, eval_a_cache, ext_a_cache, mean_fe_ms, eval_audio_s, cmds, parts,
+            name, msha, cksha, scorer, is_str, dev_rows, eval_rows, hard_rows, ext_rows, cfg, sz,
+            dev_a_cache, eval_a_cache, hard_a_cache, ext_a_cache, mean_fe_ms, eval_audio_s, cmds, parts,
+            run_dev_cf_for_gate=do_dev_cf,
         )
         results.append(res)
         write_json(out_path, {
@@ -658,22 +937,24 @@ def main() -> None:
             "models": results,
         })
 
-    # Automatically emit bound `teacher_gate` JSON comparing A1 Unfreeze FP32 against A0 & Pure Timer on dev!
+    # Automatically emit DEV-ONLY bound `teacher_gate` JSON (ZERO eval leakage, zero-safe `val_or`, bound checkpoint SHA!)
     by_name = {m["name"]: m for m in results}
     a0_m = by_name.get("A0_smart_turn_v3.2_cpu_int8")
     a1_m = by_name.get("route_a_unfreeze_fp32")
     eligible_langs: list[str] = []
     per_lang_cmp: dict[str, Any] = {}
-    cf_passed = bool(a1_m and a1_m["full_timeline_counterfactuals"]["full_timeline_counterfactual_passed"])
+    dev_cf = a1_m.get("dev_counterfactuals_for_teacher_gate") if a1_m else None
+    cf_passed = bool(dev_cf and dev_cf.get("computed_on_split") == "dev" and dev_cf.get("full_timeline_counterfactual_passed"))
     if a0_m and a1_m and cf_passed:
         for lg in ("zh", "en", "zh-en"):
             d0 = a0_m["dev_by_language"].get(lg)
             d1 = a1_m["dev_by_language"].get(lg)
             if d0 and d1:
-                beats_a0 = (
-                    (d1["turn_barge_in_rate"] or 1.0) <= (d0["turn_barge_in_rate"] or 1.0) + 0.01
-                    and (d1["latency_p95_ms"] or 9999.0) < (d0["latency_p95_ms"] or 9999.0)
-                )
+                br0 = val_or(d0.get("turn_barge_in_rate"), 1.0)
+                br1 = val_or(d1.get("turn_barge_in_rate"), 1.0)
+                p95_0 = val_or(d0.get("latency_p95_ms"), 9999.0)
+                p95_1 = val_or(d1.get("latency_p95_ms"), 9999.0)
+                beats_a0 = (br1 <= br0 + 0.01) and (p95_1 < p95_0)
                 per_lang_cmp[lg] = {"a0_dev": d0, "a1_dev": d1, "beats_a0": beats_a0}
                 if beats_a0:
                     eligible_langs.append(lg)
@@ -681,15 +962,18 @@ def main() -> None:
     data_manifest_p = ARTIFACTS_DIR / f"data_audit_manifest_{args.data_subdir}.json"
     teacher_gate = {
         "data_subdir": args.data_subdir,
+        "gate_computed_on_split": "dev",
         "data_manifest_sha256": sha256_file(data_manifest_p) if data_manifest_p.exists() else None,
         "teacher_model_name": a1_m["name"] if a1_m else None,
-        "teacher_model_sha256": a1_m["model_sha256"] if a1_m else None,
+        "teacher_onnx_sha256": a1_m["model_sha256"] if a1_m else None,
+        "teacher_checkpoint_sha256": a1_m["source_checkpoint_sha256"] if a1_m else None,
         "shortcut_ablation_passed": cf_passed,
+        "dev_counterfactual_summary": dev_cf["gate_checks"] if dev_cf else None,
         "eligible_languages": eligible_langs,
         "per_language_dev_comparison": per_lang_cmp,
     }
     write_json(ARTIFACTS_DIR / f"teacher_gate_{args.data_subdir}.json", teacher_gate)
-    print(f"[evaluate] Auto teacher gate written: passed={cf_passed}, eligible_langs={eligible_langs}", flush=True)
+    print(f"[evaluate] Auto DEV-ONLY teacher gate written: passed={cf_passed}, eligible_langs={eligible_langs}", flush=True)
     print(f"[evaluate] Complete! Full report written to {out_path}", flush=True)
 
 

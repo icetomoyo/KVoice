@@ -54,7 +54,69 @@ class RawUtterance:
     start_s: float
     end_s: float
     text: str
-    wav: np.ndarray         # 16 kHz mono float32
+    wav: np.ndarray | None  # 16 kHz mono float32 (None if filtered out while preserving raw timeline)
+    keep: bool = True
+    raw_next_gap_s: float | None = None
+    raw_next_filtered: bool = False
+    crosstalk_after: bool = False
+
+
+def annotate_raw_adjacency(utterances: list[RawUtterance]) -> dict[str, int]:
+    """Compute true raw chronological adjacency BEFORE any utterance filtering.
+
+    Preserves the original `[start_s, end_s]` of filtered short/long/non-speech utterances so that
+    dropping a short utterance in the middle NEVER fabricates a fake `>= 1.5s` turn-end gap!
+    """
+    by_spk: dict[tuple[str, str, str], list[RawUtterance]] = defaultdict(list)
+    for u in utterances:
+        by_spk[(u.split, u.raw_session_id, u.raw_speaker_id)].append(u)
+
+    stats = {"total_raw": len(utterances), "kept": 0, "filtered_preserved_for_adjacency": 0, "next_is_filtered_short_gap": 0}
+    for utts in by_spk.values():
+        utts.sort(key=lambda u: (u.start_s, u.end_s, u.utt_id))
+        for i, u in enumerate(utts):
+            if u.keep:
+                stats["kept"] += 1
+            else:
+                stats["filtered_preserved_for_adjacency"] += 1
+            if i + 1 < len(utts):
+                nxt = utts[i + 1]
+                gap = max(0.0, float(nxt.start_s) - float(u.end_s))
+                u.raw_next_gap_s = gap
+                u.raw_next_filtered = not nxt.keep
+                if u.keep and u.raw_next_filtered and gap < 1.5:
+                    stats["next_is_filtered_short_gap"] += 1
+            else:
+                # End of speaker recording in this session
+                u.raw_next_gap_s = None
+                u.raw_next_filtered = False
+    return stats
+
+
+def parse_praat_textgrid(tg_path: Path) -> list[dict[str, Any]]:
+    """Parse standard Praat ooTextFile TextGrid IntervalTiers into speaker intervals."""
+    txt = tg_path.read_text(encoding="utf-8", errors="ignore")
+    tier_blocks = re.split(r"item\s*\[\d+\]:", txt)[1:]
+    out: list[dict[str, Any]] = []
+    name_re = re.compile(r'name\s*=\s*"([^"]+)"')
+    int_re = re.compile(
+        r"intervals\s*\[\d+\]:\s*xmin\s*=\s*([0-9.eE+-]+)\s*xmax\s*=\s*([0-9.eE+-]+)\s*text\s*=\s*\"([^\"]*)\"",
+        re.MULTILINE,
+    )
+    for blk in tier_blocks:
+        if 'class = "IntervalTier"' not in blk:
+            continue
+        nm = name_re.search(blk)
+        if not nm:
+            continue
+        spk = nm.group(1).strip()
+        for m in int_re.finditer(blk):
+            xmin = float(m.group(1))
+            xmax = float(m.group(2))
+            text = m.group(3).strip()
+            if xmax > xmin:
+                out.append({"speaker": spk, "xmin": xmin, "xmax": xmax, "text": text})
+    return out
 
 
 def compute_script_family(text: str | None) -> str | None:
@@ -248,24 +310,43 @@ def build_unified_timelines(
     """
     rng = np.random.default_rng(seed)
 
-    # 1. Group strictly by (split, raw_session_id, raw_speaker_id) and collect same-session room-tone
+    # 1. Run VAD on kept utterances FIRST; mark no-speech clips as keep=False (still preserved on timeline!)
     by_group: dict[tuple[str, str, str], list[RawUtterance]] = defaultdict(list)
     rt_bank: dict[tuple[str, str], list[np.ndarray]] = defaultdict(list)
     utt_vad_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    audit_counts: Counter[str] = Counter()
 
     for u in utterances:
+        if not u.keep or u.wav is None or len(u.wav) == 0:
+            u.keep = False
+            continue
+        u_dur_s = len(u.wav) / SR
+        if u_dur_s + 1.5 > max_stream_s:
+            u.keep = False
+            audit_counts[f"{u.split}_filtered_too_long_preserved_adj"] += 1
+            continue
         times_ms, probs = vad.speech_probs(u.wav)
         if not np.any(probs >= 0.45):
+            u.keep = False
+            audit_counts[f"{u.split}_filtered_no_vad_preserved_adj"] += 1
             continue
         utt_vad_cache[u.turn_id] = (times_ms, probs)
-        by_group[(u.split, u.raw_session_id, u.raw_speaker_id)].append(u)
         if len(rt_bank[(u.raw_session_id, u.raw_speaker_id)]) < 300:
             rt_bank[(u.raw_session_id, u.raw_speaker_id)].extend(collect_room_tone_frames(u.wav, probs))
+
+    # CRITICAL PHASE 2.0 FIX: Compute true raw chronological adjacency across ALL utterances
+    # (including filtered short/long/no-VAD utterances!) BEFORE dropping `keep=False` items!
+    adj_stats = annotate_raw_adjacency(utterances)
+    for k, v in adj_stats.items():
+        audit_counts[f"raw_adj_{k}"] = v
+
+    for u in utterances:
+        if u.keep:
+            by_group[(u.split, u.raw_session_id, u.raw_speaker_id)].append(u)
 
     all_pauses: list[dict[str, Any]] = []
     all_clips: list[dict[str, Any]] = []
     sessions_by_split: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    audit_counts: Counter[str] = Counter()
     stream_counter: Counter[str] = Counter()
 
     for (split, raw_ses, raw_spk), utts in sorted(by_group.items()):
@@ -275,29 +356,24 @@ def build_unified_timelines(
 
         # Pack chronological utterances into non-overlapping continuous streams <= max_stream_s
         # Each utterance appears ONCE in exactly ONE stream!
+        # Break the stream cleanly whenever `u.raw_next_filtered` is True so we never splice across a dropped utterance.
         idx = 0
         while idx < len(utts):
             stream_utts: list[RawUtterance] = []
-            stream_gaps_s: list[float] = []  # gap after each utterance inside this stream
+            stream_gaps_s: list[float] = []  # TRUE raw gap after each utterance (from unfiltered timeline!)
             est_s = 0.0
 
             while idx < len(utts):
                 u = utts[idx]
+                assert u.wav is not None
                 u_dur_s = len(u.wav) / SR
-                if u_dur_s + 1.5 > max_stream_s:
-                    # Skip unusually long single clip (>18.5s) rather than truncating
-                    audit_counts[f"{split}_skipped_too_long"] += 1
-                    idx += 1
-                    continue
 
-                # Compute natural gap to next utterance of the same speaker
-                if idx + 1 < len(utts):
-                    nat_gap_s = max(0.0, utts[idx + 1].start_s - u.end_s)
-                else:
-                    nat_gap_s = 1.6  # session end
+                # Use TRUE raw_next_gap_s computed BEFORE filtering!
+                # None means genuine end of speaker recording in this raw session.
+                nat_gap_s = 1.6 if u.raw_next_gap_s is None else float(u.raw_next_gap_s)
 
-                # Cap visual silence inserted between turns inside one stream to 1.6s (preserving >=1.5s turn-end cue)
-                ins_gap_s = min(nat_gap_s, 1.6) if nat_gap_s >= 1.5 else max(0.05, nat_gap_s)
+                # Cap silence inserted between turns inside one stream to 1.6s (preserving >=1.5s turn-end cue)
+                ins_gap_s = 1.5 if u.raw_next_filtered else (min(nat_gap_s, 1.6) if nat_gap_s >= 1.5 else max(0.05, nat_gap_s))
                 if stream_utts and (est_s + u_dur_s + ins_gap_s) > max_stream_s:
                     break
 
@@ -305,6 +381,11 @@ def build_unified_timelines(
                 stream_gaps_s.append(nat_gap_s)
                 est_s += u_dur_s + ins_gap_s
                 idx += 1
+
+                # If the next original utterance on the raw timeline was filtered out, break stream here
+                # so the next kept utterance starts a fresh stream instead of splicing across missing audio!
+                if u.raw_next_filtered:
+                    break
 
             if not stream_utts:
                 continue
@@ -434,13 +515,18 @@ def build_unified_timelines(
                             sf.write(c_path, stitched[clip_st:clip_en], SR, subtype="PCM_16")
                             all_clips.append({**rec, "audio_path": str(c_path), "duration_ms": round((clip_en - clip_st) / SR * 1000.0, 1)})
 
-                # 2) Post-utterance boundary: STRICT intent check (Spec Section 2.4!)
-                #    - nat_gap_s < 0.18s -> UNKNOWN (NEVER positive turn_end!)
-                #    - 0.18s <= nat_gap_s < 1.5s -> UNKNOWN (ambiguous monologue continuation — excluded!)
+                # 2) Post-utterance boundary: STRICT intent check (Spec Section 2.4 + Phase 2.0 raw adjacency!)
+                #    - nat_gap_s < 1.5s on UNFILTERED raw timeline -> UNKNOWN (NEVER positive turn_end!)
+                #    - crosstalk_after (another speaker overlaps/speaks within 1.5s) -> UNKNOWN
                 #    - bare hesitation filler -> UNKNOWN
-                #    - nat_gap_s >= 1.5s (and non-filler) -> high-confidence TURN_END!
-                if nat_gap_s < 1.5 or is_bare_hesitation_filler(u.text):
-                    audit_counts[f"{split}_{u.language}_unknown_boundary_excluded"] += 1
+                #    - nat_gap_s >= 1.5s (and non-filler, no crosstalk) -> high-confidence TURN_END!
+                if nat_gap_s < 1.5 or u.crosstalk_after or is_bare_hesitation_filler(u.text):
+                    if u.crosstalk_after:
+                        audit_counts[f"{split}_{u.language}_unknown_crosstalk_excluded"] += 1
+                    elif u.raw_next_filtered and nat_gap_s < 1.5:
+                        audit_counts[f"{split}_{u.language}_unknown_filtered_neighbor_excluded"] += 1
+                    else:
+                        audit_counts[f"{split}_{u.language}_unknown_boundary_excluded"] += 1
                     continue
 
                 last_sp_ms = u_islands[-1][1]
@@ -598,3 +684,86 @@ def sample_deduplicated_turns(
         },
     }
     return out, accounting
+
+
+def _duration_bin(ms: float) -> str:
+    if ms < 350.0:
+        return "200-350ms"
+    if ms < 550.0:
+        return "350-550ms"
+    if ms < 800.0:
+        return "550-800ms"
+    return "800-1100ms"
+
+
+def build_matched_duration_hard_eval(
+    eval_pauses: list[dict[str, Any]],
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Construct a matched-duration hard evaluation set where positive (`turn_end`) and negative (`mid_turn`)
+    pauses share IDENTICAL observed silence duration `matched_probe_ms`.
+
+    On this set, any pure silence timer (or model acting as a silence counter) achieves ROC-AUC = 0.5000.
+    """
+    rng = np.random.default_rng(seed)
+    hard_rows: list[dict[str, Any]] = []
+    stats_by_lang: dict[str, Any] = {}
+    bin_counts: Counter[str] = Counter()
+
+    for lang in ("zh", "en", "zh-en"):
+        negs = [
+            r for r in eval_pauses
+            if r["language"] == lang and (not r["is_turn_end"]) and 200.0 <= float(r["pause_duration_ms"]) <= 1100.0
+        ]
+        poss = [r for r in eval_pauses if r["language"] == lang and r["is_turn_end"]]
+        if not negs or not poss:
+            continue
+
+        neg_idx = list(range(len(negs)))
+        pos_idx = list(range(len(poss)))
+        rng.shuffle(neg_idx)
+        rng.shuffle(pos_idx)
+        n_pairs = min(len(neg_idx), len(pos_idx))
+
+        neg_durs = []
+        pos_durs = []
+        for k in range(n_pairs):
+            rn = negs[neg_idx[k]]
+            rp = poss[pos_idx[k]]
+            # Exact identical observation duration strictly before user resumes on the negative pause
+            matched_ms = round(max(180.0, min(float(rn["pause_duration_ms"]) - 20.0, 1000.0)), 1)
+            dbin = _duration_bin(matched_ms)
+            pair_id = f"hard_{lang}_{k:04d}"
+            bin_counts[dbin] += 1
+            neg_durs.append(matched_ms)
+            pos_durs.append(matched_ms)
+
+            hard_rows.append({
+                **rn,
+                "hard_sample_id": f"{pair_id}_neg",
+                "matched_pair_id": pair_id,
+                "matched_probe_ms": matched_ms,
+                "duration_bin": dbin,
+            })
+            hard_rows.append({
+                **rp,
+                "hard_sample_id": f"{pair_id}_pos",
+                "matched_pair_id": pair_id,
+                "matched_probe_ms": matched_ms,
+                "duration_bin": dbin,
+            })
+
+        stats_by_lang[lang] = {
+            "n_pairs": n_pairs,
+            "pos_mean_matched_ms": round(float(np.mean(pos_durs)), 1),
+            "neg_mean_matched_ms": round(float(np.mean(neg_durs)), 1),
+            "max_pair_duration_diff_ms": 0.0,
+        }
+
+    summary = {
+        "total_items": len(hard_rows),
+        "total_pairs": len(hard_rows) // 2,
+        "by_language": stats_by_lang,
+        "by_duration_bin_pairs": dict(sorted(bin_counts.items())),
+    }
+    return hard_rows, summary

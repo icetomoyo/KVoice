@@ -68,23 +68,32 @@ class RouteACalibReader(CalibrationDataReader):
             return None
 
 
+def _balanced_lang_sample(rows: list[dict[str, Any]], max_per_lang: int) -> list[dict[str, Any]]:
+    by_lang: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_lang.setdefault(r.get("language", "unknown"), []).append(r)
+    out: list[dict[str, Any]] = []
+    for lg in ("zh", "en", "zh-en"):
+        if lg in by_lang:
+            out.extend(by_lang[lg][:max_per_lang])
+    return out
+
+
 def verify_real_audio_quant_route_a(
     fp32_path: Path,
     int8_path: Path,
     real_pause_rows: list[dict[str, Any]],
     int8_tol: float = 0.05,
-    max_pauses: int = 80,
+    max_per_lang: int = 50,
 ) -> dict[str, Any]:
     fe = RouteAFeatureExtractor(chunk_length=8)
     sess_f = make_cpu_session(fp32_path, threads=1)
     sess_i = make_cpu_session(int8_path, threads=1)
     in_name = sess_f.get_inputs()[0].name
 
-    diffs: list[float] = []
-    disagree_05 = 0
-    disagree_07 = 0
-    n_pauses = 0
-    for r in real_pause_rows[:max_pauses]:
+    sample_rows = _balanced_lang_sample(real_pause_rows, max_per_lang=max_per_lang)
+    records: list[tuple[str, float, bool, bool]] = []
+    for r in sample_rows:
         wav, _ = sf.read(r["audio_path"], dtype="float32")
         if wav.ndim > 1:
             wav = wav.mean(axis=-1)
@@ -95,33 +104,43 @@ def verify_real_audio_quant_route_a(
         feat = np.expand_dims(fe(wav[:cut]), axis=0).astype(np.float32)
         pf = float(sess_f.run(None, {in_name: feat})[0].reshape(-1)[0])
         pi = float(sess_i.run(None, {in_name: feat})[0].reshape(-1)[0])
-        diffs.append(abs(pf - pi))
-        if (pf >= 0.5) != (pi >= 0.5):
-            disagree_05 += 1
-        if (pf >= 0.7) != (pi >= 0.7):
-            disagree_07 += 1
-        n_pauses += 1
+        records.append((r["language"], abs(pf - pi), (pf >= 0.5) != (pi >= 0.5), (pf >= 0.7) != (pi >= 0.7)))
 
-    arr = np.asarray(diffs, dtype=np.float64)
-    max_d = float(np.max(arr)) if len(arr) else 1.0
-    p95_d = float(np.percentile(arr, 95)) if len(arr) else 1.0
-    mean_d = float(np.mean(arr)) if len(arr) else 1.0
-    over_rate = float(np.mean(arr > int8_tol)) if len(arr) else 1.0
-    agree_07 = 1.0 - (disagree_07 / max(n_pauses, 1))
-    gate_passed = (max_d <= int8_tol) and (agree_07 >= 0.98)
+    def summarize(sub: list[tuple[str, float, bool, bool]]) -> dict[str, Any]:
+        n_p = len(sub)
+        arr = np.asarray([x[1] for x in sub], dtype=np.float64)
+        max_d = float(np.max(arr)) if n_p else 1.0
+        p95_d = float(np.percentile(arr, 95)) if n_p else 1.0
+        mean_d = float(np.mean(arr)) if n_p else 1.0
+        over_rate = float(np.mean(arr > int8_tol)) if n_p else 1.0
+        dis05 = sum(1 for x in sub if x[2])
+        dis07 = sum(1 for x in sub if x[3])
+        agree07 = 1.0 - (dis07 / max(n_p, 1))
+        ok = (n_p > 0) and (max_d <= int8_tol) and (agree07 >= 0.98)
+        return {
+            "n_real_pauses": n_p,
+            "max_abs_diff": round(max_d, 6),
+            "p95_abs_diff": round(p95_d, 6),
+            "mean_abs_diff": round(mean_d, 6),
+            "rate_over_0_05": round(over_rate, 4),
+            "threshold_disagreement_at_0_5": round(dis05 / max(n_p, 1), 4),
+            "threshold_disagreement_at_0_7": round(dis07 / max(n_p, 1), 4),
+            "decision_agreement_at_0_7": round(agree07, 4),
+            "int8_gate_passed": ok,
+            "status": "gate_passed" if ok else "research_diagnostic_only",
+        }
 
-    return {
-        "n_real_pauses": n_pauses,
-        "max_abs_diff": round(max_d, 6),
-        "p95_abs_diff": round(p95_d, 6),
-        "mean_abs_diff": round(mean_d, 6),
-        "rate_over_0_05": round(over_rate, 4),
-        "threshold_disagreement_at_0_5": round(disagree_05 / max(n_pauses, 1), 4),
-        "threshold_disagreement_at_0_7": round(disagree_07 / max(n_pauses, 1), 4),
-        "decision_agreement_at_0_7": round(agree_07, 4),
-        "int8_gate_passed": gate_passed,
-        "status": "gate_passed" if gate_passed else "research_diagnostic_only",
+    overall = summarize(records)
+    by_lang = {
+        lg: summarize([x for x in records if x[0] == lg])
+        for lg in ("zh", "en", "zh-en")
+        if any(x[0] == lg for x in records)
     }
+    all_pass = overall["int8_gate_passed"] and all(v["int8_gate_passed"] for v in by_lang.values())
+    overall["by_language"] = by_lang
+    overall["int8_gate_passed"] = all_pass
+    overall["status"] = "gate_passed" if all_pass else "research_diagnostic_only"
+    return overall
 
 
 def verify_real_audio_quant_route_b(
@@ -130,20 +149,17 @@ def verify_real_audio_quant_route_b(
     real_pause_rows: list[dict[str, Any]],
     hidden_dim: int = 256,
     int8_tol: float = 0.05,
-    max_pauses: int = 160,
+    max_per_lang: int = 60,
 ) -> dict[str, Any]:
-    """Real-audio frame-by-frame & pause-decision quantization gate for Route B."""
+    """Language-stratified real-audio frame-by-frame & pause-decision quantization gate for Route B."""
     sf_scorer = RouteBOnnxScorer(fp32_path, "fp32", hidden_dim=hidden_dim, threads=1)
     si_scorer = RouteBOnnxScorer(int8_path, "int8", hidden_dim=hidden_dim, threads=1)
 
-    frame_diffs: list[float] = []
-    pauses_over_tol = 0
-    disagree_frame_05 = 0
-    disagree_frame_07 = 0
-    decision_disagree_07 = 0
-    n_pauses = 0
+    sample_rows = _balanced_lang_sample(real_pause_rows, max_per_lang=max_per_lang)
+    # Per pause record: (lang, diffs_arr, dis05_count, dis07_count, dec_disagree_07)
+    pause_recs: list[tuple[str, np.ndarray, int, int, bool]] = []
 
-    for r in real_pause_rows[:max_pauses]:
+    for r in sample_rows:
         wav, _ = sf.read(r["audio_path"], dtype="float32")
         if wav.ndim > 1:
             wav = wav.mean(axis=-1)
@@ -158,7 +174,6 @@ def verify_real_audio_quant_route_b(
         t_f, p_f, _ = sf_scorer.run_stream(wav_cut)
         _, p_i, _ = si_scorer.run_stream(wav_cut)
 
-        # Evaluate frames inside the causal pause candidate window [sp_end + 160ms, sp_end + min(p_dur, 1200ms)]
         win_end = sp_end_ms + min(p_dur_ms, 1200.0)
         sel = (t_f >= sp_end_ms + 160.0) & (t_f <= win_end)
         if not np.any(sel):
@@ -166,40 +181,56 @@ def verify_real_audio_quant_route_b(
         pf_w = p_f[sel]
         pi_w = p_i[sel]
         d = np.abs(pf_w - pi_w)
-        frame_diffs.extend(d.tolist())
-        if float(np.max(d)) > int8_tol:
-            pauses_over_tol += 1
-        disagree_frame_05 += int(np.sum((pf_w >= 0.5) != (pi_w >= 0.5)))
-        disagree_frame_07 += int(np.sum((pf_w >= 0.7) != (pi_w >= 0.7)))
-        if bool(np.any(pf_w >= 0.7)) != bool(np.any(pi_w >= 0.7)):
-            decision_disagree_07 += 1
-        n_pauses += 1
+        pause_recs.append((
+            r["language"],
+            d,
+            int(np.sum((pf_w >= 0.5) != (pi_w >= 0.5))),
+            int(np.sum((pf_w >= 0.7) != (pi_w >= 0.7))),
+            bool(np.any(pf_w >= 0.7)) != bool(np.any(pi_w >= 0.7)),
+        ))
 
-    arr = np.asarray(frame_diffs, dtype=np.float64)
-    n_frames = len(arr)
-    max_d = float(np.max(arr)) if n_frames else 1.0
-    p95_d = float(np.percentile(arr, 95)) if n_frames else 1.0
-    mean_d = float(np.mean(arr)) if n_frames else 1.0
-    frames_over = int(np.sum(arr > int8_tol)) if n_frames else 0
-    agree_dec = 1.0 - (decision_disagree_07 / max(n_pauses, 1))
-    gate_passed = (max_d <= int8_tol) and (agree_dec >= 0.98)
+    def summarize(sub: list[tuple[str, np.ndarray, int, int, bool]]) -> dict[str, Any]:
+        n_p = len(sub)
+        arr = np.concatenate([x[1] for x in sub]).astype(np.float64) if n_p else np.zeros(0, dtype=np.float64)
+        n_f = len(arr)
+        max_d = float(np.max(arr)) if n_f else 1.0
+        p95_d = float(np.percentile(arr, 95)) if n_f else 1.0
+        mean_d = float(np.mean(arr)) if n_f else 1.0
+        f_over = int(np.sum(arr > int8_tol)) if n_f else 0
+        p_over = sum(1 for x in sub if float(np.max(x[1])) > int8_tol)
+        d05 = sum(x[2] for x in sub)
+        d07 = sum(x[3] for x in sub)
+        dec_dis = sum(1 for x in sub if x[4])
+        agree_dec = 1.0 - (dec_dis / max(n_p, 1))
+        ok = (n_p > 0) and (max_d <= int8_tol) and (agree_dec >= 0.98)
+        return {
+            "n_real_pauses": n_p,
+            "n_real_frames": n_f,
+            "max_abs_diff": round(max_d, 6),
+            "p95_abs_diff": round(p95_d, 6),
+            "mean_abs_diff": round(mean_d, 6),
+            "frames_over_0_05": f_over,
+            "frames_over_0_05_rate": round(f_over / max(n_f, 1), 4),
+            "pauses_over_0_05": p_over,
+            "pauses_over_0_05_rate": round(p_over / max(n_p, 1), 4),
+            "frame_disagreement_at_0_5": round(d05 / max(n_f, 1), 4),
+            "frame_disagreement_at_0_7": round(d07 / max(n_f, 1), 4),
+            "final_pause_decision_agreement_at_0_7": round(agree_dec, 4),
+            "int8_gate_passed": ok,
+            "status": "gate_passed" if ok else "research_diagnostic_only",
+        }
 
-    return {
-        "n_real_pauses": n_pauses,
-        "n_real_frames": n_frames,
-        "max_abs_diff": round(max_d, 6),
-        "p95_abs_diff": round(p95_d, 6),
-        "mean_abs_diff": round(mean_d, 6),
-        "frames_over_0_05": frames_over,
-        "frames_over_0_05_rate": round(frames_over / max(n_frames, 1), 4),
-        "pauses_over_0_05": pauses_over_tol,
-        "pauses_over_0_05_rate": round(pauses_over_tol / max(n_pauses, 1), 4),
-        "frame_disagreement_at_0_5": round(disagree_frame_05 / max(n_frames, 1), 4),
-        "frame_disagreement_at_0_7": round(disagree_frame_07 / max(n_frames, 1), 4),
-        "final_pause_decision_agreement_at_0_7": round(agree_dec, 4),
-        "int8_gate_passed": gate_passed,
-        "status": "gate_passed" if gate_passed else "research_diagnostic_only",
+    overall = summarize(pause_recs)
+    by_lang = {
+        lg: summarize([x for x in pause_recs if x[0] == lg])
+        for lg in ("zh", "en", "zh-en")
+        if any(x[0] == lg for x in pause_recs)
     }
+    all_pass = overall["int8_gate_passed"] and all(v["int8_gate_passed"] for v in by_lang.values())
+    overall["by_language"] = by_lang
+    overall["int8_gate_passed"] = all_pass
+    overall["status"] = "gate_passed" if all_pass else "research_diagnostic_only"
+    return overall
 
 
 def export_route_a(
@@ -257,6 +288,7 @@ def export_route_a(
         "model_version": model_version,
         "route": "A",
         "source_checkpoint": str(ckpt_path),
+        "source_checkpoint_sha256": sha256_file(ckpt_path),
         "sample_rate": SR,
         "files": {
             "fp32": {
@@ -297,7 +329,11 @@ def export_route_b(
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     arch = ckpt["arch"]
     model = CausalGRUTurnModel(
-        in_dim=arch["in_dim"], proj_dim=arch["proj_dim"], hidden_dim=arch["hidden_dim"], num_layers=arch["num_layers"]
+        in_dim=arch["in_dim"],
+        proj_dim=arch["proj_dim"],
+        hidden_dim=arch["hidden_dim"],
+        num_layers=arch["num_layers"],
+        dual_head=bool(arch.get("dual_head", False)),
     ).eval().cpu()
     model.load_state_dict(ckpt["model_state_dict"])
 
@@ -374,6 +410,8 @@ def export_route_b(
         "model_version": model_version,
         "route": "B",
         "source_checkpoint": str(ckpt_path),
+        "source_checkpoint_sha256": sha256_file(ckpt_path),
+        "dual_head_trained": bool(arch.get("dual_head", False)),
         "sample_rate": SR,
         "step_samples": ROUTE_B_FRAME,
         "step_ms": 20.0,
@@ -414,6 +452,7 @@ def main() -> None:
     parser.add_argument("--route-a-ckpt", type=str, default=None)
     parser.add_argument("--route-a-head-ckpt", type=str, default=None)
     parser.add_argument("--route-b-ckpt", type=str, default=None)
+    parser.add_argument("--route-b-extra", type=str, nargs="*", default=[], help="Extra key=ckpt_path pairs for Route B ablations")
     args = parser.parse_args()
 
     ensure_dirs()
@@ -444,6 +483,17 @@ def main() -> None:
         exports["route_b1_pure"] = export_route_b(
             Path(args.route_b_ckpt), exports_dir / ver, real_pauses, opset=cfg["route_b"]["onnx_opset"], model_version=ver
         )
+
+    for pair in args.route_b_extra:
+        if "=" not in pair:
+            continue
+        k, ckpt_str = pair.split("=", 1)
+        p = Path(ckpt_str)
+        if p.exists():
+            ver = f"kvoice-{k.replace('_', '-')}-{args.data_subdir}"
+            exports[k] = export_route_b(
+                p, exports_dir / ver, real_pauses, opset=cfg["route_b"]["onnx_opset"], model_version=ver
+            )
 
     # Separate gate-passed vs research-diagnostic artifacts explicitly
     gate_passed_list = []

@@ -33,7 +33,7 @@ from kvoice_td.common import (
     write_json,
 )
 from kvoice_td.features import RouteAFeatureExtractor, SR
-from kvoice_td.metrics import binary_diagnostics
+from kvoice_td.metrics import binary_diagnostics, val_or
 from kvoice_td.models_a import WhisperTinyTurnModel, compute_route_a_loss, fit_temperature
 
 
@@ -190,8 +190,8 @@ def train_stage(
         elapsed_s = time.perf_counter() - t0
         # Early-stop criterion: ROC-AUC penalized slightly by barge-in (FP) rate
         ov = dev_metrics["overall"]
-        auc = ov.get("roc_auc") or ov.get("f1") or 0.0
-        fp_rate = ov.get("fp_rate_barge_in") or 0.0
+        auc = val_or(ov.get("roc_auc"), val_or(ov.get("f1"), 0.0))
+        fp_rate = val_or(ov.get("fp_rate_barge_in"), 0.0)
         score = float(auc) - 0.15 * float(fp_rate)
 
         ep_rec = {

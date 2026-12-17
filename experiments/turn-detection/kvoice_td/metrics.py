@@ -1,15 +1,16 @@
-"""Evaluation metrics for turn detection (Phase 1.5 hardened).
+"""Evaluation metrics for turn detection (Phase 2.0 hardened).
 
-Fixes implemented per Phase 1.5 review:
-1. Unified causal decision timing across Route A (on-demand) and Route B (streaming):
-   - `score_available_ms = trigger_probe_ms + vad_lag_ms + infer_latency_ms`
-   - If `not is_turn_end` and `score_available_ms >= pause_duration_ms`, the user has ALREADY resumed
-     speaking before the model score arrived -> host discards stale score (cancelled, NOT a barge-in).
-2. Primary barge-in metric strictly follows `docs/research/turn-detection-training.md` Section 5:
-   - `turn_barge_in_rate`: turns with mid-turn pause(s) that were cut early at least once / total turns with mid-turn pause(s).
-   - `pause_barge_in_rate`: reported alongside as secondary diagnostic (per-pause early cut rate).
-   - Dev-set 5% operating point locks strictly on `turn_barge_in_rate`.
-3. Session-clustered bootstrap 95% CIs over `turn_barge_in_rate`, `latency_p50_ms`, and `latency_p95_ms`.
+Phase 2.0 additions:
+1. Safe `None` handling everywhere (eliminates Python `0.0 or default` zero-value falsy bugs!).
+2. Joint Early-Endpoint + Pure-Timer Fallback policy search `(min_silence_ms, threshold, max_wait_ms)`
+   strictly locked on DEV to meet `turn_barge_in_rate <= 5%` with minimum `(P95, mean_wait, P50)`.
+3. Full Stage 2 metrics:
+   - `turn_barge_in_rate` (primary) & `pause_barge_in_rate`
+   - `latency_p50_ms`, `latency_p95_ms`, `mean_wait_ms`
+   - `early_endpoint_rate` (fraction of turn_ends closed by model BEFORE `max_wait_ms`)
+   - `false_merge_rate` (fraction of independent adjacent command pairs separated by a gap that fail
+     to split before the next command starts!)
+4. Matched-duration hard-eval AUC/barge-in scoring (where positive & negative share identical pause length).
 """
 
 from __future__ import annotations
@@ -19,6 +20,10 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+
+
+def val_or(x: float | None, default: float) -> float:
+    return default if x is None else float(x)
 
 
 @dataclass
@@ -38,6 +43,282 @@ class PauseEvalItem:
     stream_probs: list[float] | None = None
     stream_step_overhead_ms: float = 0.0
     vad_lag_ms: float = 0.0
+    # Optional gap (ms) until an independent subsequent command starts (for false_merge_rate)
+    next_independent_cmd_gap_ms: float | None = None
+
+
+def simulate_policy_on_item(
+    item: PauseEvalItem,
+    threshold: float,
+    min_silence_ms: float = 200.0,
+    timeout_ms: float = 2000.0,
+    max_probes: int | None = None,
+) -> dict[str, Any]:
+    """Strictly causal decision simulation comparing score availability time, user resume time, and max_wait fallback.
+
+    `timeout_ms` acts as the pure-timer fallback (`max_wait_ms`):
+    - If model triggers before `timeout_ms + vad_lag_ms` AND before `user_resume_ms`, `triggered_by = "model"` (early endpoint!).
+    - Otherwise, if `timeout_ms + vad_lag_ms < user_resume_ms`, `triggered_by = "timer_fallback"`!
+    """
+    decision_delay_ms: float | None = None
+    triggered_by = "none"
+    model_calls = 0
+    stale_discarded = 0
+
+    user_resume_ms = float("inf") if item.is_turn_end else float(item.pause_duration_ms)
+    fallback_available_ms = float(timeout_ms) + float(item.vad_lag_ms)
+
+    if item.stream_delays_ms is not None and item.stream_probs is not None:
+        for d_ms, p in zip(item.stream_delays_ms, item.stream_probs):
+            if d_ms >= user_resume_ms:
+                break
+            if d_ms < min_silence_ms:
+                continue
+            model_calls += 1
+            score_available_ms = float(d_ms) + float(item.vad_lag_ms) + float(item.stream_step_overhead_ms)
+            if score_available_ms >= fallback_available_ms:
+                break
+            if p >= threshold:
+                if score_available_ms < user_resume_ms:
+                    decision_delay_ms = score_available_ms
+                    triggered_by = "model"
+                else:
+                    stale_discarded += 1
+                break
+    else:
+        probes = sorted(d for d in item.probe_probs.keys() if d >= min_silence_ms)
+        if max_probes is not None:
+            probes = probes[:max_probes]
+        for d_ms in probes:
+            if d_ms >= user_resume_ms:
+                break
+            model_calls += 1
+            infer_ms = float(item.probe_latencies_ms.get(d_ms, 0.0))
+            score_available_ms = float(d_ms) + float(item.vad_lag_ms) + infer_ms
+            if score_available_ms >= fallback_available_ms:
+                break
+            if item.probe_probs[d_ms] >= threshold:
+                if score_available_ms < user_resume_ms:
+                    decision_delay_ms = score_available_ms
+                    triggered_by = "model"
+                else:
+                    stale_discarded += 1
+                break
+
+    if decision_delay_ms is None and fallback_available_ms < user_resume_ms:
+        decision_delay_ms = fallback_available_ms
+        triggered_by = "timer_fallback"
+
+    fired = decision_delay_ms is not None
+    barge_in = (not item.is_turn_end) and fired
+    early_end = item.is_turn_end and (triggered_by == "model")
+    missed_end = item.is_turn_end and (triggered_by != "model")
+    timed_out = triggered_by == "timer_fallback"
+
+    # False merge check: if this turn_end is followed by an independent command after `next_independent_cmd_gap_ms`
+    # (e.g. 800ms pair gap), failing to endpoint before the next command starts merges two independent commands!
+    false_merged: bool | None = None
+    if item.is_turn_end and item.next_independent_cmd_gap_ms is not None:
+        false_merged = (decision_delay_ms is None) or (decision_delay_ms >= float(item.next_independent_cmd_gap_ms))
+
+    return {
+        "sample_id": item.sample_id,
+        "turn_id": item.turn_id,
+        "session_id": item.session_id,
+        "language": item.language,
+        "scenario": item.scenario,
+        "is_turn_end": item.is_turn_end,
+        "fired": fired,
+        "barge_in": barge_in,
+        "early_endpoint": early_end,
+        "stale_discarded": stale_discarded,
+        "missed_end": missed_end,
+        "timed_out": timed_out,
+        "triggered_by": triggered_by,
+        "latency_ms": decision_delay_ms if (item.is_turn_end and decision_delay_ms is not None) else None,
+        "false_merged": false_merged,
+        "model_calls": model_calls,
+    }
+
+
+def aggregate_metrics(results: list[dict[str, Any]], timeout_ms: float = 2000.0) -> dict[str, Any]:
+    neg = [r for r in results if not r["is_turn_end"]]
+    pos = [r for r in results if r["is_turn_end"]]
+
+    neg_by_turn: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in neg:
+        neg_by_turn[r["turn_id"]].append(r)
+
+    n_neg_turns = len(neg_by_turn)
+    barge_in_turns = sum(1 for rs in neg_by_turn.values() if any(r["barge_in"] for r in rs))
+    turn_barge_in_rate = (barge_in_turns / n_neg_turns) if n_neg_turns > 0 else float("nan")
+
+    n_neg_pauses = len(neg)
+    barge_in_pauses = sum(1 for r in neg if r["barge_in"])
+    pause_barge_in_rate = (barge_in_pauses / n_neg_pauses) if n_neg_pauses > 0 else float("nan")
+
+    n_pos = len(pos)
+    pos_lats = [r["latency_ms"] if r["latency_ms"] is not None else timeout_ms for r in pos]
+    early_ends = sum(1 for r in pos if r.get("early_endpoint"))
+    missed_ends = sum(1 for r in pos if r["missed_end"])
+    timeouts = sum(1 for r in results if r["timed_out"])
+    stale_total = sum(int(r.get("stale_discarded", 0)) for r in results)
+
+    # False-merge rate at standard 800ms independent-command gap (or item-provided gap)
+    fm_eval_items = [r for r in pos if r.get("false_merged") is not None]
+    if fm_eval_items:
+        fm_count = sum(1 for r in fm_eval_items if r["false_merged"])
+        false_merge_rate = fm_count / len(fm_eval_items)
+    elif pos_lats:
+        # Proxy on 800ms independent command gap (matching KBot-rhythm-replay pair gap = 800ms)
+        fm_count = sum(1 for lat in pos_lats if lat >= 800.0)
+        false_merge_rate = fm_count / len(pos_lats)
+    else:
+        false_merge_rate = float("nan")
+
+    if pos_lats:
+        arr = np.asarray(pos_lats, dtype=np.float64)
+        p50 = float(np.percentile(arr, 50))
+        p95 = float(np.percentile(arr, 95))
+        mean_wait = float(np.mean(arr))
+        within_320 = float(np.mean(arr <= 320.0))
+        within_550 = float(np.mean(arr <= 550.0))
+    else:
+        p50 = p95 = mean_wait = within_320 = within_550 = float("nan")
+
+    return {
+        "n_total_pauses": len(results),
+        "n_pos_turns": n_pos,
+        "n_neg_turns": n_neg_turns,
+        "n_neg_pauses": n_neg_pauses,
+        "turn_barge_in_count": barge_in_turns,
+        "turn_barge_in_rate": round(turn_barge_in_rate, 4) if np.isfinite(turn_barge_in_rate) else None,
+        "pause_barge_in_count": barge_in_pauses,
+        "pause_barge_in_rate": round(pause_barge_in_rate, 4) if np.isfinite(pause_barge_in_rate) else None,
+        "stale_scores_discarded": stale_total,
+        "early_endpoint_rate": round(early_ends / n_pos, 4) if n_pos > 0 else None,
+        "missed_end_rate": round(missed_ends / n_pos, 4) if n_pos > 0 else None,
+        "timeout_count": timeouts,
+        "latency_p50_ms": round(p50, 1) if np.isfinite(p50) else None,
+        "latency_p95_ms": round(p95, 1) if np.isfinite(p95) else None,
+        "mean_wait_ms": round(mean_wait, 1) if np.isfinite(mean_wait) else None,
+        "false_merge_rate_at_800ms_gap": round(false_merge_rate, 4) if np.isfinite(false_merge_rate) else None,
+        "within_320ms_rate": round(within_320, 4) if np.isfinite(within_320) else None,
+        "within_550ms_rate": round(within_550, 4) if np.isfinite(within_550) else None,
+        "avg_model_calls_per_pause": round(float(np.mean([r["model_calls"] for r in results])), 2) if results else 0.0,
+    }
+
+
+def sweep_barge_in_latency_curve(
+    items: list[PauseEvalItem],
+    thresholds: list[float] | None = None,
+    min_silence_ms: float = 200.0,
+    timeout_ms: float = 2000.0,
+    max_probes: int | None = None,
+) -> list[dict[str, Any]]:
+    if thresholds is None:
+        thresholds = [round(x, 3) for x in np.linspace(0.1, 0.99, 37)]
+    curve: list[dict[str, Any]] = []
+    for thr in thresholds:
+        res = [simulate_policy_on_item(it, thr, min_silence_ms, timeout_ms, max_probes) for it in items]
+        m = aggregate_metrics(res, timeout_ms=timeout_ms)
+        m["threshold"] = thr
+        m["min_silence_ms"] = min_silence_ms
+        m["max_wait_ms"] = timeout_ms
+        curve.append(m)
+    return curve
+
+
+def select_threshold_for_barge_in(
+    dev_items: list[PauseEvalItem],
+    target_barge_in: float = 0.05,
+    min_silence_candidates_ms: list[float] | None = None,
+    timeout_ms: float = 2000.0,
+    max_probes: int | None = None,
+) -> dict[str, Any]:
+    """Fixed-timeout policy lock: select (min_silence_ms, threshold) on dev meeting turn_barge_in <= target."""
+    return select_joint_early_endpoint_policy(
+        dev_items,
+        target_barge_in=target_barge_in,
+        min_silence_candidates_ms=min_silence_candidates_ms,
+        max_wait_candidates_ms=[timeout_ms],
+        max_probes=max_probes,
+    )
+
+
+def select_joint_early_endpoint_policy(
+    dev_items: list[PauseEvalItem],
+    target_barge_in: float = 0.05,
+    min_silence_candidates_ms: list[float] | None = None,
+    max_wait_candidates_ms: list[float] | None = None,
+    max_probes: int | None = None,
+    objective: str = "p95_first",
+) -> dict[str, Any]:
+    """Jointly lock (min_silence_ms, threshold, max_wait_ms) on DEV for early-endpoint + timer-fallback strategy.
+
+    `objective`:
+    - `"p95_first"`: minimizes `(latency_p95_ms, mean_wait_ms, latency_p50_ms)` subject to `turn_barge_in <= target`.
+    - `"mean_wait_first"`: minimizes `(mean_wait_ms, latency_p50_ms, latency_p95_ms)` subject to `turn_barge_in <= target`.
+    """
+    if min_silence_candidates_ms is None:
+        min_silence_candidates_ms = [200.0, 350.0, 550.0]
+    if max_wait_candidates_ms is None:
+        max_wait_candidates_ms = [700.0, 800.0, 900.0, 1000.0, 1100.0, 1200.0, 1500.0, 2000.0]
+
+    def _obj_key(m: dict[str, Any]) -> tuple[float, float, float]:
+        if objective == "mean_wait_first":
+            return (m["mean_wait_ms"], m["latency_p50_ms"], m["latency_p95_ms"])
+        return (m["latency_p95_ms"], m["mean_wait_ms"], m["latency_p50_ms"])
+
+    best: dict[str, Any] | None = None
+    thresholds = [round(x, 3) for x in np.linspace(0.05, 0.995, 95)]
+
+    for mw in max_wait_candidates_ms:
+        for ms in min_silence_candidates_ms:
+            if ms >= mw:
+                continue
+            for thr in thresholds:
+                res = [simulate_policy_on_item(it, thr, ms, mw, max_probes) for it in dev_items]
+                m = aggregate_metrics(res, timeout_ms=mw)
+                br = m["turn_barge_in_rate"]
+                p95 = m["latency_p95_ms"]
+                mw_avg = m["mean_wait_ms"]
+                p50 = m["latency_p50_ms"]
+                if br is None or p95 is None or mw_avg is None or p50 is None:
+                    continue
+                if br <= target_barge_in:
+                    cand = {
+                        "reachable": True,
+                        "objective": objective,
+                        "metric_locked": "turn_barge_in_rate",
+                        "threshold": thr,
+                        "min_silence_ms": ms,
+                        "max_wait_ms": mw,
+                        "dev_metrics": m,
+                    }
+                    if best is None or _obj_key(m) < _obj_key(best["dev_metrics"]):
+                        best = cand
+
+    if best is not None:
+        return best
+
+    fallback: dict[str, Any] | None = None
+    mw_fb = max(max_wait_candidates_ms)
+    for ms in min_silence_candidates_ms:
+        for thr in [0.9, 0.95, 0.99, 0.999]:
+            res = [simulate_policy_on_item(it, thr, ms, mw_fb, max_probes) for it in dev_items]
+            m = aggregate_metrics(res, timeout_ms=mw_fb)
+            if fallback is None or val_or(m["turn_barge_in_rate"], 1.0) < val_or(fallback["dev_metrics"]["turn_barge_in_rate"], 1.0):
+                fallback = {
+                    "reachable": False,
+                    "metric_locked": "turn_barge_in_rate",
+                    "threshold": thr,
+                    "min_silence_ms": ms,
+                    "max_wait_ms": mw_fb,
+                    "dev_metrics": m,
+                }
+    assert fallback is not None
+    return fallback
 
 
 def evaluate_pure_silence_timer(
@@ -48,7 +329,7 @@ def evaluate_pure_silence_timer(
     timeout_ms: float = 2000.0,
     bootstrap_resamples: int = 1000,
 ) -> dict[str, Any]:
-    """Pure Silence Timer baseline (no neural model): fire after fixed `wait_ms + vad_lag_ms` of silence."""
+    """Pure Silence Timer baseline (zero neural compute): fires after `wait_ms + vad_lag_ms`."""
     candidates_ms = list(range(200, 2001, 50))
     best_wait: int | None = None
     best_dev: dict[str, Any] | None = None
@@ -63,13 +344,16 @@ def evaluate_pure_silence_timer(
             if not fired and to_ms < user_resume:
                 fired = True
                 lat = to_ms
-                by = "timeout"
+                by = "timer_fallback"
             elif fired:
                 lat = trig_ms
                 by = "timer"
             else:
                 lat = None
                 by = "none"
+            fm: bool | None = None
+            if it.is_turn_end and it.next_independent_cmd_gap_ms is not None:
+                fm = (lat is None) or (lat >= float(it.next_independent_cmd_gap_ms))
             out.append({
                 "sample_id": it.sample_id,
                 "turn_id": it.turn_id,
@@ -79,11 +363,13 @@ def evaluate_pure_silence_timer(
                 "is_turn_end": it.is_turn_end,
                 "fired": fired,
                 "barge_in": (not it.is_turn_end) and fired,
+                "early_endpoint": False,
                 "stale_discarded": 0,
-                "missed_end": it.is_turn_end and (by == "timeout"),
-                "timed_out": by == "timeout",
+                "missed_end": it.is_turn_end and (by == "timer_fallback"),
+                "timed_out": by == "timer_fallback",
                 "triggered_by": by,
                 "latency_ms": lat if (it.is_turn_end and lat is not None) else None,
+                "false_merged": fm,
                 "model_calls": 0,
             })
         return out
@@ -122,6 +408,7 @@ def evaluate_pure_silence_timer(
             "reachable": reachable,
             "metric_locked": "turn_barge_in_rate",
             "wait_ms": best_wait,
+            "max_wait_ms": best_wait,
             "vad_lag_ms": vad_lag_ms,
             "dev_metrics": best_dev,
         },
@@ -131,227 +418,12 @@ def evaluate_pure_silence_timer(
     }
 
 
-def simulate_policy_on_item(
-    item: PauseEvalItem,
-    threshold: float,
-    min_silence_ms: float = 200.0,
-    timeout_ms: float = 2000.0,
-    max_probes: int | None = None,
-) -> dict[str, Any]:
-    """Strictly causal decision simulation comparing score availability time, user resume time, and timeout.
-
-    For a mid-turn pause (`is_turn_end=False`), the user resumes speaking at `pause_duration_ms` after
-    `speech_end_ms`. Any trigger whose `score_available_ms >= pause_duration_ms` arrives AFTER the user
-    has already resumed speaking, so the host discards the stale score (no barge-in).
-    """
-    decision_delay_ms: float | None = None
-    triggered_by = "none"
-    model_calls = 0
-    stale_discarded = 0
-
-    user_resume_ms = float("inf") if item.is_turn_end else float(item.pause_duration_ms)
-    timeout_available_ms = float(timeout_ms) + float(item.vad_lag_ms)
-
-    if item.stream_delays_ms is not None and item.stream_probs is not None:
-        for d_ms, p in zip(item.stream_delays_ms, item.stream_probs):
-            # Stop feeding once user resumes speaking
-            if d_ms >= user_resume_ms:
-                break
-            if d_ms < min_silence_ms:
-                continue
-            model_calls += 1
-            score_available_ms = float(d_ms) + float(item.vad_lag_ms) + float(item.stream_step_overhead_ms)
-            if score_available_ms >= timeout_available_ms:
-                break
-            if p >= threshold:
-                if score_available_ms < user_resume_ms:
-                    decision_delay_ms = score_available_ms
-                    triggered_by = "model"
-                else:
-                    stale_discarded += 1
-                break
-    else:
-        probes = sorted(d for d in item.probe_probs.keys() if d >= min_silence_ms)
-        if max_probes is not None:
-            probes = probes[:max_probes]
-        for d_ms in probes:
-            # Probe is not even dispatched if user already resumed speaking before d_ms
-            if d_ms >= user_resume_ms:
-                break
-            model_calls += 1
-            infer_ms = float(item.probe_latencies_ms.get(d_ms, 0.0))
-            score_available_ms = float(d_ms) + float(item.vad_lag_ms) + infer_ms
-            if score_available_ms >= timeout_available_ms:
-                break
-            if item.probe_probs[d_ms] >= threshold:
-                if score_available_ms < user_resume_ms:
-                    decision_delay_ms = score_available_ms
-                    triggered_by = "model"
-                else:
-                    # User resumed speaking while inference was in flight -> host discards stale score!
-                    stale_discarded += 1
-                break
-
-    # Silence timeout fallback: fires only if no earlier model trigger AND user did not resume before timeout
-    if decision_delay_ms is None and timeout_available_ms < user_resume_ms:
-        decision_delay_ms = timeout_available_ms
-        triggered_by = "timeout"
-
-    fired = decision_delay_ms is not None
-    barge_in = (not item.is_turn_end) and fired
-    missed_end = item.is_turn_end and (triggered_by != "model")
-    timed_out = triggered_by == "timeout"
-
-    return {
-        "sample_id": item.sample_id,
-        "turn_id": item.turn_id,
-        "session_id": item.session_id,
-        "language": item.language,
-        "scenario": item.scenario,
-        "is_turn_end": item.is_turn_end,
-        "fired": fired,
-        "barge_in": barge_in,
-        "stale_discarded": stale_discarded,
-        "missed_end": missed_end,
-        "timed_out": timed_out,
-        "triggered_by": triggered_by,
-        "latency_ms": decision_delay_ms if (item.is_turn_end and decision_delay_ms is not None) else None,
-        "model_calls": model_calls,
-    }
-
-
-def aggregate_metrics(results: list[dict[str, Any]], timeout_ms: float = 2000.0) -> dict[str, Any]:
-    neg = [r for r in results if not r["is_turn_end"]]
-    pos = [r for r in results if r["is_turn_end"]]
-
-    # Primary metric per spec Section 5: turn-level barge-in rate
-    neg_by_turn: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in neg:
-        neg_by_turn[r["turn_id"]].append(r)
-
-    n_neg_turns = len(neg_by_turn)
-    barge_in_turns = sum(1 for rs in neg_by_turn.values() if any(r["barge_in"] for r in rs))
-    turn_barge_in_rate = (barge_in_turns / n_neg_turns) if n_neg_turns > 0 else float("nan")
-
-    # Secondary metric: per-pause false-cut rate
-    n_neg_pauses = len(neg)
-    barge_in_pauses = sum(1 for r in neg if r["barge_in"])
-    pause_barge_in_rate = (barge_in_pauses / n_neg_pauses) if n_neg_pauses > 0 else float("nan")
-
-    n_pos = len(pos)
-    pos_lats = [r["latency_ms"] if r["latency_ms"] is not None else timeout_ms for r in pos]
-    missed_ends = sum(1 for r in pos if r["missed_end"])
-    timeouts = sum(1 for r in results if r["timed_out"])
-    stale_total = sum(int(r.get("stale_discarded", 0)) for r in results)
-
-    if pos_lats:
-        arr = np.asarray(pos_lats, dtype=np.float64)
-        p50 = float(np.percentile(arr, 50))
-        p95 = float(np.percentile(arr, 95))
-        within_320 = float(np.mean(arr <= 320.0))
-        within_550 = float(np.mean(arr <= 550.0))
-    else:
-        p50 = p95 = within_320 = within_550 = float("nan")
-
-    return {
-        "n_total_pauses": len(results),
-        "n_pos_turns": n_pos,
-        "n_neg_turns": n_neg_turns,
-        "n_neg_pauses": n_neg_pauses,
-        "turn_barge_in_count": barge_in_turns,
-        "turn_barge_in_rate": round(turn_barge_in_rate, 4) if np.isfinite(turn_barge_in_rate) else None,
-        "pause_barge_in_count": barge_in_pauses,
-        "pause_barge_in_rate": round(pause_barge_in_rate, 4) if np.isfinite(pause_barge_in_rate) else None,
-        "stale_scores_discarded": stale_total,
-        "missed_end_rate": round(missed_ends / n_pos, 4) if n_pos > 0 else None,
-        "timeout_count": timeouts,
-        "latency_p50_ms": round(p50, 1) if np.isfinite(p50) else None,
-        "latency_p95_ms": round(p95, 1) if np.isfinite(p95) else None,
-        "within_320ms_rate": round(within_320, 4) if np.isfinite(within_320) else None,
-        "within_550ms_rate": round(within_550, 4) if np.isfinite(within_550) else None,
-        "avg_model_calls_per_pause": round(float(np.mean([r["model_calls"] for r in results])), 2) if results else 0.0,
-    }
-
-
-def sweep_barge_in_latency_curve(
-    items: list[PauseEvalItem],
-    thresholds: list[float] | None = None,
-    min_silence_ms: float = 200.0,
-    timeout_ms: float = 2000.0,
-    max_probes: int | None = None,
-) -> list[dict[str, Any]]:
-    if thresholds is None:
-        thresholds = [round(x, 3) for x in np.linspace(0.1, 0.99, 37)]
-    curve: list[dict[str, Any]] = []
-    for thr in thresholds:
-        res = [simulate_policy_on_item(it, thr, min_silence_ms, timeout_ms, max_probes) for it in items]
-        m = aggregate_metrics(res, timeout_ms=timeout_ms)
-        m["threshold"] = thr
-        m["min_silence_ms"] = min_silence_ms
-        curve.append(m)
-    return curve
-
-
-def select_threshold_for_barge_in(
-    dev_items: list[PauseEvalItem],
-    target_barge_in: float = 0.05,
-    min_silence_candidates_ms: list[float] | None = None,
-    timeout_ms: float = 2000.0,
-    max_probes: int | None = None,
-) -> dict[str, Any]:
-    """Select (min_silence_ms, threshold) on dev set meeting turn_barge_in_rate <= target_barge_in with lowest P95."""
-    if min_silence_candidates_ms is None:
-        min_silence_candidates_ms = [200.0, 350.0, 550.0]
-    best: dict[str, Any] | None = None
-    thresholds = [round(x, 3) for x in np.linspace(0.05, 0.995, 95)]
-
-    for ms in min_silence_candidates_ms:
-        for thr in thresholds:
-            res = [simulate_policy_on_item(it, thr, ms, timeout_ms, max_probes) for it in dev_items]
-            m = aggregate_metrics(res, timeout_ms=timeout_ms)
-            br = m["turn_barge_in_rate"]
-            p95 = m["latency_p95_ms"]
-            p50 = m["latency_p50_ms"]
-            if br is None or p95 is None:
-                continue
-            if br <= target_barge_in:
-                cand = {
-                    "reachable": True,
-                    "metric_locked": "turn_barge_in_rate",
-                    "threshold": thr,
-                    "min_silence_ms": ms,
-                    "dev_metrics": m,
-                }
-                if best is None or (p95, p50) < (best["dev_metrics"]["latency_p95_ms"], best["dev_metrics"]["latency_p50_ms"]):
-                    best = cand
-
-    if best is not None:
-        return best
-
-    fallback: dict[str, Any] | None = None
-    for ms in min_silence_candidates_ms:
-        for thr in [0.9, 0.95, 0.99, 0.999]:
-            res = [simulate_policy_on_item(it, thr, ms, timeout_ms, max_probes) for it in dev_items]
-            m = aggregate_metrics(res, timeout_ms=timeout_ms)
-            if fallback is None or (m["turn_barge_in_rate"] or 1.0) < (fallback["dev_metrics"]["turn_barge_in_rate"] or 1.0):
-                fallback = {
-                    "reachable": False,
-                    "metric_locked": "turn_barge_in_rate",
-                    "threshold": thr,
-                    "min_silence_ms": ms,
-                    "dev_metrics": m,
-                }
-    assert fallback is not None
-    return fallback
-
-
 def bootstrap_ci_by_session(
     results: list[dict[str, Any]],
     n_resamples: int = 1000,
     seed: int = 42,
     timeout_ms: float = 2000.0,
 ) -> dict[str, Any]:
-    """Session-clustered bootstrap 95% CIs for turn_barge_in_rate, latency_p50_ms, and latency_p95_ms."""
     by_sess: dict[str, list[dict[str, Any]]] = {}
     for r in results:
         by_sess.setdefault(r["session_id"], []).append(r)
@@ -363,7 +435,6 @@ def bootstrap_ci_by_session(
     tbrs, p50s, p95s = [], [], []
     for _ in range(n_resamples):
         picked = rng.choice(sess_ids, size=len(sess_ids), replace=True)
-        # Ensure resampled session turns get distinct turn IDs per draw
         sample_res = []
         for draw_i, sid in enumerate(picked):
             for r in by_sess[sid]:

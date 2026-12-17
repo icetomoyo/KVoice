@@ -26,9 +26,11 @@ import soundfile as sf
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from kvoice_td.baselines import SileroFrameVad
 from kvoice_td.common import (
     ARTIFACTS_DIR,
     DATA_DIR,
+    MODELS_DIR,
     RUNS_DIR,
     collect_env_metadata,
     ensure_dirs,
@@ -36,12 +38,14 @@ from kvoice_td.common import (
     read_json,
     read_jsonl,
     set_seed,
+    sha256_file,
     write_json,
 )
 from kvoice_td.features import CausalLogMelFrontend, ROUTE_B_FRAME, RouteAFeatureExtractor, SR
-from kvoice_td.metrics import binary_diagnostics
+from kvoice_td.metrics import binary_diagnostics, val_or
 from kvoice_td.models_a import WhisperTinyTurnModel, fit_temperature
 from kvoice_td.models_b import CausalGRUTurnModel, compute_route_b_loss
+from kvoice_td.timeline import collect_room_tone_frames, sample_room_tone
 
 STEP_MS = ROUTE_B_FRAME / SR * 1000.0  # 20.0 ms
 
@@ -56,6 +60,7 @@ def build_pause_supervision_tensors(
     n_steps: int,
     teacher_soft_map: dict[str, dict[int, float]] | None = None,
     allowed_teacher_langs: set[str] | None = None,
+    max_pause_sup_ms: float = 1000.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[dict[str, Any]], dict[str, int]]:
     """Build strictly truncation-safe, frame-aligned per-frame supervision tensors for a single session.
 
@@ -77,8 +82,8 @@ def build_pause_supervision_tensors(
     for p in pauses:
         # First frame whose audioThroughMs >= pause_start_ms + 160ms
         raw_st_f = ms_to_consumed_frame(float(p["pause_start_ms"]) + 160.0)
-        # Last frame whose audioThroughMs <= min(pause_end_ms - 20ms, pause_start_ms + 1000ms)
-        end_ms_cap = min(float(p["pause_end_ms"]) - 20.0, float(p["pause_start_ms"]) + 1000.0)
+        # Last frame whose audioThroughMs <= min(pause_end_ms - 20ms, pause_start_ms + max_pause_sup_ms)
+        end_ms_cap = min(float(p["pause_end_ms"]) - 20.0, float(p["pause_start_ms"]) + float(max_pause_sup_ms))
         raw_en_f = int(math.floor(end_ms_cap / STEP_MS)) - 1
 
         if raw_st_f < 0 or raw_st_f >= n_steps:
@@ -118,8 +123,21 @@ def build_pause_supervision_tensors(
     return labels, mask, pweights, t_probs, t_mask, eval_points, stats
 
 
+def _compute_speech_frame_labels(wav: np.ndarray, n_steps: int, vad: SileroFrameVad | None) -> tuple[torch.Tensor, torch.Tensor]:
+    if vad is None:
+        return torch.zeros(n_steps, dtype=torch.float32), torch.zeros(n_steps, dtype=torch.float32)
+    t_ms, probs = vad.speech_probs(wav)
+    if len(probs) == 0:
+        return torch.zeros(n_steps, dtype=torch.float32), torch.ones(n_steps, dtype=torch.float32)
+    step_ms = (np.arange(n_steps, dtype=np.float64) + 1.0) * STEP_MS
+    idx = np.clip(np.searchsorted(t_ms, step_ms, side="left"), 0, len(probs) - 1)
+    sp = (probs[idx] >= 0.45).astype(np.float32)
+    return torch.from_numpy(sp), torch.ones(n_steps, dtype=torch.float32)
+
+
 class RouteBSessionDataset(Dataset):
-    """Continuous-session dataset with strictly causal features and truncation-safe pause masks."""
+    """Continuous-session dataset with strictly causal features, truncation-safe pause masks,
+    optional Silero frame `p_speech` labels, and optional short-clip / pure-silence mixing."""
 
     def __init__(
         self,
@@ -128,11 +146,24 @@ class RouteBSessionDataset(Dataset):
         max_steps: int = 1200,  # 24 seconds
         teacher_soft_map: dict[str, dict[int, float]] | None = None,
         allowed_teacher_langs: set[str] | None = None,
+        max_pause_sup_ms: float = 1000.0,
+        vad: SileroFrameVad | None = None,
+        short_clip_rows: list[dict[str, Any]] | None = None,
+        n_pure_silence: int = 0,
+        seed: int = 42,
     ):
         self.sessions = sessions
         self.max_steps = max_steps
         self._items: list[dict[str, Any]] = []
-        self.supervision_stats = {"supervised_pauses": 0, "skipped_out_of_window": 0, "skipped_too_short": 0}
+        self.supervision_stats = {
+            "supervised_pauses": 0,
+            "skipped_out_of_window": 0,
+            "skipped_too_short": 0,
+            "mixed_short_clips": 0,
+            "mixed_pure_silence": 0,
+        }
+        rng = np.random.default_rng(seed)
+        rt_pool: list[np.ndarray] = []
 
         frontend.eval()
         with torch.no_grad():
@@ -147,10 +178,15 @@ class RouteBSessionDataset(Dataset):
                 feats = frontend(torch.from_numpy(wav_trim).unsqueeze(0)).squeeze(0)
 
                 labels, mask, pweights, t_probs, t_mask, eval_points, st = build_pause_supervision_tensors(
-                    s["pauses"], n_steps, teacher_soft_map, allowed_teacher_langs
+                    s["pauses"], n_steps, teacher_soft_map, allowed_teacher_langs, max_pause_sup_ms=max_pause_sup_ms
                 )
                 for k, v in st.items():
                     self.supervision_stats[k] += v
+
+                sp_labels, sp_mask = _compute_speech_frame_labels(wav_trim, n_steps, vad)
+                if vad is not None and len(rt_pool) < 400 and (short_clip_rows or n_pure_silence > 0):
+                    t_v, p_v = vad.speech_probs(wav_trim)
+                    rt_pool.extend(collect_room_tone_frames(wav_trim, p_v)[:10])
 
                 if float(mask.sum().item()) > 0.0:
                     self._items.append({
@@ -161,9 +197,99 @@ class RouteBSessionDataset(Dataset):
                         "pweights": pweights,
                         "t_probs": t_probs,
                         "t_mask": t_mask,
+                        "sp_labels": sp_labels,
+                        "sp_mask": sp_mask,
                         "length": n_steps,
                         "eval_points": eval_points,
                     })
+
+            # Optional Stage 3 Arm 3: mix balanced short clips (e.g. smart-turn-train) with symmetric noise/room-tone tail
+            if short_clip_rows:
+                for idx_c, r in enumerate(short_clip_rows):
+                    wav, _ = sf.read(r["audio_path"], dtype="float32")
+                    if wav.ndim > 1:
+                        wav = wav.mean(axis=-1)
+                    if len(wav) < int(0.3 * SR) or len(wav) > int(12.0 * SR):
+                        continue
+                    sp_end_ms = len(wav) / SR * 1000.0
+                    tail_ms = float(rng.uniform(460.0, 620.0))
+                    tail_n = int(round(tail_ms * SR / 1000.0))
+                    # Symmetric tail: 50% real room-tone, 50% low-level Gaussian noise matching clip floor
+                    if rt_pool and rng.random() < 0.5:
+                        tail = sample_room_tone(rt_pool, tail_n, rng)
+                    else:
+                        rms = float(np.sqrt(np.mean(wav * wav))) * float(rng.uniform(0.005, 0.03))
+                        tail = rng.normal(0.0, max(rms, 1e-4), size=tail_n).astype(np.float32)
+                    full_wav = np.concatenate([wav, tail])
+                    n_steps = min(len(full_wav) // ROUTE_B_FRAME, max_steps)
+                    if n_steps < 15:
+                        continue
+                    full_wav = full_wav[: n_steps * ROUTE_B_FRAME]
+                    feats = frontend(torch.from_numpy(full_wav).unsqueeze(0)).squeeze(0)
+                    pauses = [{
+                        "sample_id": f"mix_clip_{idx_c}",
+                        "turn_id": r.get("turn_id", f"mix_clip_{idx_c}"),
+                        "pause_start_ms": sp_end_ms,
+                        "pause_end_ms": sp_end_ms + tail_ms,
+                        "is_turn_end": bool(r["is_turn_end"]),
+                        "language": r["language"],
+                    }]
+                    labels, mask, pweights, t_probs, t_mask, eval_points, st = build_pause_supervision_tensors(
+                        pauses, n_steps, None, None, max_pause_sup_ms=max_pause_sup_ms
+                    )
+                    if float(mask.sum().item()) > 0.0:
+                        sp_labels, sp_mask = _compute_speech_frame_labels(full_wav, n_steps, vad)
+                        self._items.append({
+                            "stream_id": f"mix_clip_{idx_c}",
+                            "feats": feats,
+                            "labels": labels,
+                            "mask": mask,
+                            "pweights": pweights,
+                            "t_probs": t_probs,
+                            "t_mask": t_mask,
+                            "sp_labels": sp_labels,
+                            "sp_mask": sp_mask,
+                            "length": n_steps,
+                            "eval_points": eval_points,
+                        })
+                        self.supervision_stats["mixed_short_clips"] += 1
+
+            # Optional Stage 3 Arm 3: pure silence / room-tone / Gaussian noise negative clips (`p_end=0`, `p_speech=0`)
+            for k_sil in range(n_pure_silence):
+                dur_s = float(rng.uniform(1.6, 3.5))
+                n_steps = int(dur_s * 1000.0 // STEP_MS)
+                n_s = n_steps * ROUTE_B_FRAME
+                mode = k_sil % 3
+                if mode == 0:
+                    w_sil = np.zeros(n_s, dtype=np.float32)
+                elif mode == 1 and rt_pool:
+                    w_sil = sample_room_tone(rt_pool, n_s, rng)
+                else:
+                    rms = float(10.0 ** rng.uniform(-4.5, -2.2))
+                    w_sil = np.clip(rng.normal(0.0, rms, size=n_s), -1.0, 1.0).astype(np.float32)
+                feats = frontend(torch.from_numpy(w_sil).unsqueeze(0)).squeeze(0)
+                labels = torch.zeros(n_steps, dtype=torch.float32)
+                mask = torch.zeros(n_steps, dtype=torch.float32)
+                pweights = torch.zeros(n_steps, dtype=torch.float32)
+                st_f = min(8, n_steps - 1)
+                mask[st_f:] = 1.0
+                pweights[st_f:] = 1.0 / float(max(1, n_steps - st_f))
+                sp_labels = torch.zeros(n_steps, dtype=torch.float32)
+                sp_mask = torch.ones(n_steps, dtype=torch.float32) if vad is not None else torch.zeros(n_steps, dtype=torch.float32)
+                self._items.append({
+                    "stream_id": f"pure_sil_{k_sil}",
+                    "feats": feats,
+                    "labels": labels,
+                    "mask": mask,
+                    "pweights": pweights,
+                    "t_probs": torch.zeros(n_steps, dtype=torch.float32),
+                    "t_mask": torch.zeros(n_steps, dtype=torch.float32),
+                    "sp_labels": sp_labels,
+                    "sp_mask": sp_mask,
+                    "length": n_steps,
+                    "eval_points": [],
+                })
+                self.supervision_stats["mixed_pure_silence"] += 1
 
     def __len__(self) -> int:
         return len(self._items)
@@ -183,6 +309,8 @@ def collate_sessions(batch: list[dict[str, Any]]) -> dict[str, Any]:
     pweights = torch.zeros(bsz, max_t, dtype=torch.float32)
     t_probs = torch.zeros(bsz, max_t, dtype=torch.float32)
     t_mask = torch.zeros(bsz, max_t, dtype=torch.float32)
+    sp_labels = torch.zeros(bsz, max_t, dtype=torch.float32)
+    sp_mask = torch.zeros(bsz, max_t, dtype=torch.float32)
     eval_points = []
 
     for i, b in enumerate(batch):
@@ -193,6 +321,8 @@ def collate_sessions(batch: list[dict[str, Any]]) -> dict[str, Any]:
         pweights[i, :t] = b["pweights"]
         t_probs[i, :t] = b["t_probs"]
         t_mask[i, :t] = b["t_mask"]
+        sp_labels[i, :t] = b["sp_labels"]
+        sp_mask[i, :t] = b["sp_mask"]
         eval_points.append(b["eval_points"])
 
     return {
@@ -202,6 +332,8 @@ def collate_sessions(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "pweights": pweights,
         "t_probs": t_probs,
         "t_mask": t_mask,
+        "sp_labels": sp_labels,
+        "sp_mask": sp_mask,
         "eval_points": eval_points,
     }
 
@@ -271,17 +403,35 @@ def evaluate_sessions(
     return lt, yt, metrics
 
 
-def check_teacher_admission(gate_json_path: Path | None) -> tuple[bool, set[str], str]:
-    """Enforce Spec Section 4.3: teacher allowed ONLY for language groups beating A0 AND passing shortcut checks."""
+def check_teacher_admission(
+    gate_json_path: Path | None,
+    teacher_ckpt_path: Path | None = None,
+) -> tuple[bool, set[str], str]:
+    """Enforce Spec Section 4.3 + Phase 2.0 integrity checks:
+    1. Gate MUST have been computed strictly on `dev` (NEVER `eval`).
+    2. Teacher checkpoint SHA-256 MUST match `gate["teacher_checkpoint_sha256"]`.
+    3. Teacher MUST pass dev counterfactual shortcut checks and beat A0 on >= 1 language group.
+    """
     if gate_json_path is None or not gate_json_path.exists():
         return False, set(), "No certified teacher_gate JSON provided; B2 distillation blocked by spec gate."
     gate = read_json(gate_json_path)
+    if gate.get("gate_computed_on_split") != "dev":
+        return False, set(), f"Teacher gate was not computed strictly on 'dev' (got {gate.get('gate_computed_on_split')!r}); blocked."
     if not gate.get("shortcut_ablation_passed", False):
-        return False, set(), "Teacher failed counterfactual shortcut ablation check; B2 distillation blocked."
+        return False, set(), "Teacher failed dev counterfactual shortcut ablation check; B2 distillation blocked."
     eligible = set(gate.get("eligible_languages", []))
     if not eligible:
         return False, set(), "Teacher did not beat A0 on any language group on dev; B2 distillation blocked."
-    return True, eligible, f"Teacher certified for languages: {sorted(eligible)}"
+    expected_sha = gate.get("teacher_checkpoint_sha256")
+    if teacher_ckpt_path is not None:
+        if not teacher_ckpt_path.exists():
+            return False, set(), f"Teacher checkpoint missing: {teacher_ckpt_path}"
+        if not expected_sha:
+            return False, set(), "Teacher gate JSON missing teacher_checkpoint_sha256 binding; blocked."
+        actual_sha = sha256_file(teacher_ckpt_path)
+        if actual_sha != expected_sha:
+            return False, set(), f"Teacher checkpoint SHA-256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...); blocked."
+    return True, eligible, f"Teacher certified on dev (hash verified) for languages: {sorted(eligible)}"
 
 
 @torch.no_grad()
@@ -364,8 +514,10 @@ def run_route_b_training(
             pweights = batch["pweights"].to(device)
             t_probs = batch["t_probs"].to(device) if use_distill else None
             t_mask = batch["t_mask"].to(device) if use_distill else None
+            sp_labels = batch["sp_labels"].to(device) if model.dual_head else None
+            sp_mask = batch["sp_mask"].to(device) if model.dual_head else None
 
-            logits, _ = model.forward_features(feats)
+            logits, sp_logits, _ = model.forward_features_dual(feats)
             loss = compute_route_b_loss(
                 logits,
                 labels,
@@ -376,6 +528,10 @@ def run_route_b_training(
                 teacher_mask=t_mask,
                 alpha_hard=cfg_b["distill_alpha_hard"],
                 alpha_soft=cfg_b["distill_alpha_soft"],
+                speech_logits=sp_logits,
+                speech_labels=sp_labels,
+                speech_mask=sp_mask,
+                speech_loss_weight=0.3,
             ) / grad_accum
             loss.backward()
             run_loss += float(loss.item()) * grad_accum
@@ -390,8 +546,8 @@ def run_route_b_training(
         _, _, dev_metrics = evaluate_sessions(model, dev_loader, device)
         elapsed_s = time.perf_counter() - t0
         ov = dev_metrics["overall"]
-        auc = ov.get("roc_auc") or ov.get("f1") or 0.0
-        fp = ov.get("fp_rate_barge_in") or 0.0
+        auc = val_or(ov.get("roc_auc"), val_or(ov.get("f1"), 0.0))
+        fp = val_or(ov.get("fp_rate_barge_in"), 0.0)
         score = float(auc) - 0.15 * float(fp)
 
         rec = {
@@ -425,6 +581,7 @@ def run_route_b_training(
                         "proj_dim": model.proj_dim,
                         "hidden_dim": model.hidden_dim,
                         "num_layers": model.num_layers,
+                        "dual_head": model.dual_head,
                     },
                     "model_state_dict": model.state_dict(),
                     "dev_metrics": dev_metrics,
@@ -457,11 +614,17 @@ def run_route_b_training(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Route B (ultra-small causal streaming GRU)")
+    parser = argparse.ArgumentParser(description="Train Route B (ultra-small causal streaming GRU + Stage 3 ablations)")
     parser.add_argument("--config", type=str, default=None)
-    parser.add_argument("--data-subdir", type=str, default="phase1_5")
+    parser.add_argument("--data-subdir", type=str, default="phase2_0")
     parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--run-name", type=str, default="route_b_phase1_5")
+    parser.add_argument("--run-name", type=str, default="route_b_phase2_0")
+    parser.add_argument("--run-tag", type=str, default="b1_pure")
+    parser.add_argument("--ckpt-name", type=str, default="b1_pure_best.pt")
+    parser.add_argument("--max-pause-sup-ms", type=float, default=1000.0)
+    parser.add_argument("--dual-head", action="store_true", help="Enable auxiliary frame p_speech head using Silero VAD")
+    parser.add_argument("--mix-short-clips", type=int, default=0, help="Number of balanced smart-turn short clips to mix")
+    parser.add_argument("--mix-pure-silence", type=int, default=0, help="Number of pure-silence/room-tone negative streams")
     parser.add_argument("--teacher-ckpt", type=str, default=None)
     parser.add_argument("--teacher-gate-json", type=str, default=None, help="Required certified gate JSON to enable B2")
     args = parser.parse_args()
@@ -476,16 +639,45 @@ def main() -> None:
         cfg_b["epochs"] = args.epochs
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[train_b] Device={device}, data={args.data_subdir}", flush=True)
+    print(
+        f"[train_b:{args.run_tag}] Device={device}, data={args.data_subdir}, max_pause_sup_ms={args.max_pause_sup_ms}, "
+        f"dual_head={args.dual_head}, mix_short={args.mix_short_clips}, mix_sil={args.mix_pure_silence}",
+        flush=True,
+    )
 
     d_dir = DATA_DIR / args.data_subdir
     sess_train = read_jsonl(d_dir / "sessions_train.jsonl")
     sess_dev = read_jsonl(d_dir / "sessions_dev.jsonl")
     print(f"[train_b] Loaded sessions_train={len(sess_train)}, sessions_dev={len(sess_dev)}", flush=True)
 
+    vad: SileroFrameVad | None = None
+    if args.dual_head or args.mix_short_clips > 0 or args.mix_pure_silence > 0:
+        sil_p = MODELS_DIR / "baselines" / "silero-vad.onnx"
+        vad = SileroFrameVad(sil_p, threads=1)
+
+    short_clips: list[dict[str, Any]] | None = None
+    if args.mix_short_clips > 0:
+        all_tr_clips = read_jsonl(d_dir / "train_clips.jsonl")
+        st_clips = [r for r in all_tr_clips if r.get("source") == "pipecat-ai/smart-turn-data-v3.2-train"]
+        rng_m = np.random.default_rng(seed)
+        per_bucket = max(1, args.mix_short_clips // 4)
+        short_clips = []
+        for lg in ("zh", "en"):
+            for lbl in (False, True):
+                cand = [r for r in st_clips if r["language"] == lg and bool(r["is_turn_end"]) == lbl]
+                rng_m.shuffle(cand)
+                short_clips.extend(cand[:per_bucket])
+        print(f"[train_b] Prepared {len(short_clips)} balanced smart-turn short clips for Arm 3 mixing.", flush=True)
+
     fe = CausalLogMelFrontend()
-    train_ds = RouteBSessionDataset(sess_train, fe)
-    dev_ds = RouteBSessionDataset(sess_dev, fe)
+    train_ds = RouteBSessionDataset(
+        sess_train, fe, max_pause_sup_ms=args.max_pause_sup_ms,
+        vad=vad if args.dual_head else None,
+        short_clip_rows=short_clips,
+        n_pure_silence=args.mix_pure_silence,
+        seed=seed,
+    )
+    dev_ds = RouteBSessionDataset(sess_dev, fe, max_pause_sup_ms=args.max_pause_sup_ms)
     print(f"[train_b] Train supervision stats: {train_ds.supervision_stats}", flush=True)
     print(f"[train_b] Dev supervision stats: {dev_ds.supervision_stats}", flush=True)
 
@@ -496,6 +688,7 @@ def main() -> None:
         proj_dim=cfg_b["proj_dim"],
         hidden_dim=cfg_b["hidden_dim"],
         num_layers=cfg_b["num_layers"],
+        dual_head=args.dual_head,
     )
     model_b1.set_feature_stats(mean, std)
     param_count = model_b1.param_count()
@@ -511,6 +704,7 @@ def main() -> None:
         proj_dim=cfg_b["proj_dim"],
         hidden_dim=cfg_b["hidden_dim"],
         num_layers=cfg_b["num_layers"],
+        dual_head=args.dual_head,
     ).to(device)
     smoke_model.set_feature_stats(mean.to(device), std.to(device))
     sub_b = collate_sessions([train_ds[i] for i in range(min(8, len(train_ds)))])
@@ -518,8 +712,13 @@ def main() -> None:
     s_losses = []
     for _ in range(40):
         s_opt.zero_grad(set_to_none=True)
-        lg, _ = smoke_model.forward_features(sub_b["feats"].to(device))
-        ls = compute_route_b_loss(lg, sub_b["labels"].to(device), sub_b["mask"].to(device), sub_b["pweights"].to(device), 1.0)
+        lg, sp_lg, _ = smoke_model.forward_features_dual(sub_b["feats"].to(device))
+        ls = compute_route_b_loss(
+            lg, sub_b["labels"].to(device), sub_b["mask"].to(device), sub_b["pweights"].to(device), 1.0,
+            speech_logits=sp_lg,
+            speech_labels=sub_b["sp_labels"].to(device) if args.dual_head else None,
+            speech_mask=sub_b["sp_mask"].to(device) if args.dual_head else None,
+        )
         ls.backward()
         s_opt.step()
         s_losses.append(float(ls.item()))
@@ -539,27 +738,34 @@ def main() -> None:
         dev_ds=dev_ds,
         device=device,
         cfg_b=cfg_b,
-        save_path=run_dir / "b1_pure_best.pt",
-        run_tag="b1_pure",
+        save_path=run_dir / args.ckpt_name,
+        run_tag=args.run_tag,
         use_distill=False,
     )
 
     b2_res: dict[str, Any] | None = None
-    gate_ok, allowed_langs, gate_msg = check_teacher_admission(Path(args.teacher_gate_json) if args.teacher_gate_json else None)
+    t_ckpt_path = Path(args.teacher_ckpt) if args.teacher_ckpt else None
+    gate_ok, allowed_langs, gate_msg = check_teacher_admission(
+        Path(args.teacher_gate_json) if args.teacher_gate_json else None,
+        teacher_ckpt_path=t_ckpt_path,
+    )
     print(f"[train_b] B2 teacher gate: ok={gate_ok} | {gate_msg}", flush=True)
 
-    if args.teacher_ckpt and gate_ok:
-        t_path = Path(args.teacher_ckpt)
-        if t_path.exists():
+    if t_ckpt_path and gate_ok:
+        if t_ckpt_path.exists():
             print(f"[train_b] Precomputing offline strictly-causal teacher soft targets ({sorted(allowed_langs)}) ...", flush=True)
-            soft_map = precompute_causal_teacher_targets(t_path, sess_train, device, allowed_langs)
-            train_ds_distill = RouteBSessionDataset(sess_train, fe, teacher_soft_map=soft_map, allowed_teacher_langs=allowed_langs)
+            soft_map = precompute_causal_teacher_targets(t_ckpt_path, sess_train, device, allowed_langs)
+            train_ds_distill = RouteBSessionDataset(
+                sess_train, fe, teacher_soft_map=soft_map, allowed_teacher_langs=allowed_langs,
+                max_pause_sup_ms=args.max_pause_sup_ms, vad=vad if args.dual_head else None,
+            )
             set_seed(seed)
             model_b2 = CausalGRUTurnModel(
                 in_dim=cfg_b["n_mels"] * cfg_b["stack_frames"],
                 proj_dim=cfg_b["proj_dim"],
                 hidden_dim=cfg_b["hidden_dim"],
                 num_layers=cfg_b["num_layers"],
+                dual_head=args.dual_head,
             ).to(device)
             model_b2.set_feature_stats(mean.to(device), std.to(device))
             b2_res = run_route_b_training(
@@ -575,7 +781,14 @@ def main() -> None:
 
     summary = {
         "run_name": args.run_name,
+        "run_tag": args.run_tag,
         "data_subdir": args.data_subdir,
+        "ablation_config": {
+            "max_pause_sup_ms": args.max_pause_sup_ms,
+            "dual_head": args.dual_head,
+            "mix_short_clips": args.mix_short_clips,
+            "mix_pure_silence": args.mix_pure_silence,
+        },
         "env": collect_env_metadata(),
         "seed": seed,
         "param_count": param_count,
@@ -587,8 +800,8 @@ def main() -> None:
         "b2_teacher_gate": {"passed": gate_ok, "allowed_languages": sorted(allowed_langs), "reason": gate_msg},
         "b2_distill": b2_res,
     }
-    write_json(ARTIFACTS_DIR / f"{args.run_name}_report.json", summary)
-    print(f"[train_b] Finished! Report written to {ARTIFACTS_DIR / f'{args.run_name}_report.json'}", flush=True)
+    write_json(ARTIFACTS_DIR / f"{args.run_name}_{args.run_tag}_report.json", summary)
+    print(f"[train_b] Finished! Report written to {ARTIFACTS_DIR / f'{args.run_name}_{args.run_tag}_report.json'}", flush=True)
 
 
 if __name__ == "__main__":
