@@ -1,0 +1,92 @@
+# KVoice Turn Detection Phase 1 Experiment Configuration
+experiment:
+  name: "phase1-bilingual-turn-detection"
+  seed: 42
+  sample_rate: 16000
+  replay_bundle_zip: "C:/Users/ADMIN/.codex/visualizations/2026/12/15/01a27a6d-1c00-7971-be4c-e8de1f1ef04d/KBot-rhythm-replay.zip"
+  replay_bundle_sha256: "854c9ea0bdc2aeee05b0e2ffec59525d0872bd6778fcf113d04daff241f561f0"
+  kbot_workbench_dir: "C:/Works/GitProj/KodaX-AI/KBot-wt-v0.2.0/product/workbench"
+
+pinned_upstream:
+  smart_turn_repo: "https://github.com/pipecat-ai/smart-turn"
+  smart_turn_commit: "4e12f2bbef04e47c348836f57100885f6973a5ae"
+  smart_turn_model_repo: "pipecat-ai/smart-turn-v3"
+  smart_turn_model_sha: "f766f81d3cfdf7737ac64aad813d91bbfd56bf93"
+  smart_turn_cpu_onnx: "smart-turn-v3.2-cpu.onnx"
+  smart_turn_cpu_onnx_sha256: "2bb026316b14a660486a75b1733cd3fbab8c2fd0314dc9af7be49f8cca967e4f"
+  cuelight_repo: "https://github.com/sshah03/CueLight"
+  cuelight_commit: "1bec2a261aa01572594e5c87dd858c7af9a1cc8b"
+  cuelight_nano_repo: "sshah03/cuelight-nano"
+  cuelight_nano_sha: "8bc69fe809cd9b6968e65f3bd00439724b5a7c67"
+  whisper_tiny_repo: "openai/whisper-tiny"
+
+datasets:
+  smart_turn_train:
+    repo: "pipecat-ai/smart-turn-data-v3.2-train"
+    revision: "f8c95d284595defb6b88a715c356cbc5c31b7ad1"
+    license: "cc-by-4.0"
+  smart_turn_test:
+    repo: "pipecat-ai/smart-turn-data-v3.2-test"
+    revision: "dfc179241fee65b0efe81ca37786f41ce26f38ec"
+    license: "cc-by-4.0"
+  ascend:
+    repo: "CAiRE/ASCEND"
+    revision: "737e9800ae31be9932ba8464c80366559bd28424"
+    license: "cc-by-sa-4.0"
+  cs_dialogue:
+    repo: "BAAI/CS-Dialogue"
+    revision: "43a8787bd5629fbeea2ea7341adc87125f0d5a1e"
+    license: "cc-by-nc-sa-4.0"
+    research_only: true
+  ami:
+    repo: "edinburghcstr/ami"
+    revision: "46f28f2503e2ec48f8867a84eef356c70476beab"
+    license: "cc-by-4.0"
+
+route_a:
+  base_model: "openai/whisper-tiny"
+  window_seconds: 8
+  pause_eval_points_ms: [200, 350, 550, 800]
+  stage1_head:
+    epochs: 2
+    lr: 1.0e-3
+    effective_batch_size: 64
+    micro_batch_size: 32
+    weight_decay: 0.01
+  stage2_unfreeze_last2:
+    epochs: 3
+    encoder_lr: 1.0e-5
+    head_lr: 1.0e-4
+    effective_batch_size: 64
+    micro_batch_size: 32
+    weight_decay: 0.01
+    unfreeze_layers: 2
+  false_cut_weight: 1.5
+  onnx_opset: 18
+  calibration_samples: 256
+
+route_b:
+  sample_rate: 16000
+  win_samples: 400      # 25 ms
+  hop_samples: 160      # 10 ms
+  stack_frames: 2       # 20 ms = 320 samples per step
+  n_fft: 512
+  n_mels: 40
+  proj_dim: 64
+  hidden_dim: 256
+  num_layers: 2
+  epochs: 10
+  lr: 1.0e-3
+  effective_batch_size: 32
+  grad_clip: 1.0
+  weight_decay: 0.01
+  distill_alpha_hard: 0.8
+  distill_alpha_soft: 0.2
+  target_package_mb: 5.0
+  onnx_opset: 18
+
+evaluation:
+  target_barge_in_rate: 0.05
+  cpu_threads: 1
+  bootstrap_resamples: 1000
+  silence_timeout_ms: 2000

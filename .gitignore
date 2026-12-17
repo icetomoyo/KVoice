@@ -1,0 +1,34 @@
+# Experiment runtime artifacts, datasets, model weights, and caches (never commit)
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Audio, weights, checkpoints, caches, local data
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.pcm
+*.onnx
+*.onnx.data
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.parquet
+*.arrow
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+
+experiments/turn-detection/.cache/
+experiments/turn-detection/data/
+experiments/turn-detection/artifacts/
+experiments/turn-detection/runs/
+experiments/turn-detection/models/
+experiments/turn-detection/replay_bundle/
+experiments/turn-detection/.venv/

@@ -1,0 +1,35 @@
+[project]
+name = "kvoice-turn-detection"
+version = "0.1.0"
+description = "KVoice bilingual (zh/en/zh-en) turn detection A/B training and evaluation experiments"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "numpy>=2.0.0",
+    "scipy>=1.14.0",
+    "soundfile>=0.13.0",
+    "pyyaml>=6.0.2",
+    "tqdm>=4.66.0",
+    "psutil>=6.0.0",
+    "huggingface-hub>=0.27.0",
+    "datasets>=3.2.0",
+    "pyarrow>=18.0.0",
+    "transformers>=4.48.0",
+    "safetensors>=0.4.5",
+    "onnx>=1.17.0",
+    "onnxruntime>=1.20.0",
+    "onnxscript>=0.2.0",
+    "sherpa-onnx>=1.10.0",
+    "scikit-learn>=1.5.0",
+    "librosa>=0.10.2",
+    "torchaudio",
+    "torch",
+]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
