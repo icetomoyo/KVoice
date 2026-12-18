@@ -157,13 +157,16 @@ def compute_route_a_loss(
     logits: torch.Tensor,
     labels: torch.Tensor,
     false_cut_weight: float = 1.5,
+    sample_weights: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Weighted BCE loss that can penalize false cuts (label=0 predicted high) more strongly."""
+    """Weighted BCE loss that can penalize false cuts (label=0 predicted high) and balance per-source class skew."""
     logits_flat = logits.view(-1)
     labels_flat = labels.float().view(-1)
     per_sample = F.binary_cross_entropy_with_logits(logits_flat, labels_flat, reduction="none")
     weights = torch.where(labels_flat < 0.5, torch.full_like(labels_flat, false_cut_weight), torch.ones_like(labels_flat))
-    return (per_sample * weights).mean()
+    if sample_weights is not None:
+        weights = weights * sample_weights.float().view(-1)
+    return (per_sample * weights).sum() / weights.sum().clamp(min=1e-6)
 
 
 def fit_temperature(logits: torch.Tensor, labels: torch.Tensor, max_iter: int = 100) -> float:

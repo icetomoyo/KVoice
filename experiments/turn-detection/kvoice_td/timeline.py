@@ -59,6 +59,7 @@ class RawUtterance:
     raw_next_gap_s: float | None = None
     raw_next_filtered: bool = False
     crosstalk_after: bool = False
+    uncertain_tail: bool = False  # True if trailing boundary may continue in next shard / unobserved timeline
 
 
 def annotate_raw_adjacency(utterances: list[RawUtterance]) -> dict[str, int]:
@@ -373,7 +374,8 @@ def build_unified_timelines(
                 nat_gap_s = 1.6 if u.raw_next_gap_s is None else float(u.raw_next_gap_s)
 
                 # Cap silence inserted between turns inside one stream to 1.6s (preserving >=1.5s turn-end cue)
-                ins_gap_s = 1.5 if u.raw_next_filtered else (min(nat_gap_s, 1.6) if nat_gap_s >= 1.5 else max(0.05, nat_gap_s))
+                force_break = u.raw_next_filtered or u.crosstalk_after or u.uncertain_tail
+                ins_gap_s = 1.5 if force_break else (min(nat_gap_s, 1.6) if nat_gap_s >= 1.5 else max(0.05, nat_gap_s))
                 if stream_utts and (est_s + u_dur_s + ins_gap_s) > max_stream_s:
                     break
 
@@ -382,9 +384,9 @@ def build_unified_timelines(
                 est_s += u_dur_s + ins_gap_s
                 idx += 1
 
-                # If the next original utterance on the raw timeline was filtered out, break stream here
-                # so the next kept utterance starts a fresh stream instead of splicing across missing audio!
-                if u.raw_next_filtered:
+                # Phase 2.1 fix (Spec #3): break stream cleanly on filtered neighbor, crosstalk_after, OR uncertain_tail
+                # so we NEVER splice across missing audio, crosstalk, or shard-truncated timelines!
+                if force_break:
                     break
 
             if not stream_utts:
@@ -515,13 +517,16 @@ def build_unified_timelines(
                             sf.write(c_path, stitched[clip_st:clip_en], SR, subtype="PCM_16")
                             all_clips.append({**rec, "audio_path": str(c_path), "duration_ms": round((clip_en - clip_st) / SR * 1000.0, 1)})
 
-                # 2) Post-utterance boundary: STRICT intent check (Spec Section 2.4 + Phase 2.0 raw adjacency!)
+                # 2) Post-utterance boundary: STRICT intent check (Spec Section 2.4 + Phase 2.1 full-shard adjacency!)
                 #    - nat_gap_s < 1.5s on UNFILTERED raw timeline -> UNKNOWN (NEVER positive turn_end!)
                 #    - crosstalk_after (another speaker overlaps/speaks within 1.5s) -> UNKNOWN
+                #    - uncertain_tail (trailing shard/timeline boundary unobserved) -> UNKNOWN
                 #    - bare hesitation filler -> UNKNOWN
-                #    - nat_gap_s >= 1.5s (and non-filler, no crosstalk) -> high-confidence TURN_END!
-                if nat_gap_s < 1.5 or u.crosstalk_after or is_bare_hesitation_filler(u.text):
-                    if u.crosstalk_after:
+                #    - nat_gap_s >= 1.5s (and non-filler, no crosstalk, observed tail) -> high-confidence TURN_END!
+                if nat_gap_s < 1.5 or u.crosstalk_after or u.uncertain_tail or is_bare_hesitation_filler(u.text):
+                    if u.uncertain_tail:
+                        audit_counts[f"{split}_{u.language}_unknown_uncertain_tail_excluded"] += 1
+                    elif u.crosstalk_after:
                         audit_counts[f"{split}_{u.language}_unknown_crosstalk_excluded"] += 1
                     elif u.raw_next_filtered and nat_gap_s < 1.5:
                         audit_counts[f"{split}_{u.language}_unknown_filtered_neighbor_excluded"] += 1
@@ -764,6 +769,123 @@ def build_matched_duration_hard_eval(
         "total_items": len(hard_rows),
         "total_pairs": len(hard_rows) // 2,
         "by_language": stats_by_lang,
+        "by_duration_bin_pairs": dict(sorted(bin_counts.items())),
+    }
+    return hard_rows, summary
+
+
+def build_strict_same_speaker_hard_eval(
+    eval_pauses: list[dict[str, Any]],
+    seed: int = 42,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Construct a STRICT within-(source, raw_session_id, raw_speaker_id) matched-duration hard set (Phase 2.1).
+
+    Invariants enforced on EVERY pair (neg, pos):
+    1. Identical `source`, `raw_session_id`, `raw_speaker_id`, and `language`.
+    2. Identical `matched_probe_ms` (`max_pair_duration_diff_ms == 0.0`).
+    3. Strictly disjoint `turn_id`s across the entire hard set (zero duplicated turns).
+    4. Prefers `neg.stream_id != pos.stream_id` (different continuous streams) whenever available.
+    5. Guarantees: source-only classifier, session-only classifier, speaker-only classifier, AND pure
+       silence timer ALL achieve exact `ROC-AUC == 0.5000`!
+    """
+    rng = np.random.default_rng(seed)
+    by_key: dict[tuple[str, str, str, str], dict[str, list[dict[str, Any]]]] = defaultdict(lambda: {"neg": [], "pos": []})
+    for r in eval_pauses:
+        key = (r["language"], r["source"], r["raw_session_id"], r["raw_speaker_id"])
+        if r["is_turn_end"]:
+            by_key[key]["pos"].append(r)
+        elif 200.0 <= float(r["pause_duration_ms"]) <= 1100.0:
+            by_key[key]["neg"].append(r)
+
+    hard_rows: list[dict[str, Any]] = []
+    used_turns: set[str] = set()
+    bin_counts: Counter[str] = Counter()
+    source_pair_counts: Counter[str] = Counter()
+    diff_stream_pairs = 0
+    same_stream_pairs = 0
+    pair_idx = 0
+
+    for (lang, src, raw_ses, raw_spk) in sorted(by_key.keys()):
+        negs = list(by_key[(lang, src, raw_ses, raw_spk)]["neg"])
+        poss = list(by_key[(lang, src, raw_ses, raw_spk)]["pos"])
+        if not negs or not poss:
+            continue
+        rng.shuffle(negs)
+        rng.shuffle(poss)
+
+        used_pos_idx: set[int] = set()
+        for rn in negs:
+            if rn["turn_id"] in used_turns:
+                continue
+            # Prefer a positive from a DIFFERENT continuous stream & different turn_id
+            chosen_j: int | None = None
+            for pass_diff_stream in (True, False):
+                for j, rp in enumerate(poss):
+                    if j in used_pos_idx or rp["turn_id"] in used_turns or rp["turn_id"] == rn["turn_id"]:
+                        continue
+                    if pass_diff_stream and rp.get("stream_id") == rn.get("stream_id"):
+                        continue
+                    chosen_j = j
+                    break
+                if chosen_j is not None:
+                    break
+            if chosen_j is None:
+                continue
+
+            rp = poss[chosen_j]
+            used_pos_idx.add(chosen_j)
+            used_turns.add(rn["turn_id"])
+            used_turns.add(rp["turn_id"])
+
+            matched_ms = round(max(180.0, min(float(rn["pause_duration_ms"]) - 20.0, 1000.0)), 1)
+            dbin = _duration_bin(matched_ms)
+            pair_id = f"strict_{lang}_{pair_idx:04d}"
+            pair_idx += 1
+            bin_counts[dbin] += 1
+            source_pair_counts[f"{lang}:{src}"] += 1
+            if rp.get("stream_id") != rn.get("stream_id"):
+                diff_stream_pairs += 1
+            else:
+                same_stream_pairs += 1
+
+            hard_rows.append({
+                **rn,
+                "hard_sample_id": f"{pair_id}_neg",
+                "matched_pair_id": pair_id,
+                "matched_probe_ms": matched_ms,
+                "duration_bin": dbin,
+            })
+            hard_rows.append({
+                **rp,
+                "hard_sample_id": f"{pair_id}_pos",
+                "matched_pair_id": pair_id,
+                "matched_probe_ms": matched_ms,
+                "duration_bin": dbin,
+            })
+
+    stats_by_lang: dict[str, Any] = {}
+    for lang in ("zh", "en", "zh-en"):
+        sub = [r for r in hard_rows if r["language"] == lang]
+        if sub:
+            pos_d = [r["matched_probe_ms"] for r in sub if r["is_turn_end"]]
+            neg_d = [r["matched_probe_ms"] for r in sub if not r["is_turn_end"]]
+            stats_by_lang[lang] = {
+                "n_pairs": len(sub) // 2,
+                "unique_speakers": len({r["raw_speaker_id"] for r in sub}),
+                "unique_raw_sessions": len({r["raw_session_id"] for r in sub}),
+                "pos_mean_matched_ms": round(float(np.mean(pos_d)), 1),
+                "neg_mean_matched_ms": round(float(np.mean(neg_d)), 1),
+                "max_pair_duration_diff_ms": 0.0,
+            }
+
+    summary = {
+        "total_items": len(hard_rows),
+        "total_pairs": len(hard_rows) // 2,
+        "different_stream_pairs": diff_stream_pairs,
+        "same_stream_pairs": same_stream_pairs,
+        "unique_turn_ids": len(used_turns),
+        "by_language": stats_by_lang,
+        "pairs_by_lang_source": dict(sorted(source_pair_counts.items())),
         "by_duration_bin_pairs": dict(sorted(bin_counts.items())),
     }
     return hard_rows, summary

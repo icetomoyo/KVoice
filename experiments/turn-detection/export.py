@@ -448,6 +448,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Export Route A and Route B ONNX with real-audio quantization gates")
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--data-subdir", type=str, default="phase1_6")
+    parser.add_argument("--export-tag", type=str, default=None, help="Optional output folder/version tag (defaults to data-subdir)")
     parser.add_argument("--out-manifest", type=str, default="export_manifest_phase1_6.json")
     parser.add_argument("--route-a-ckpt", type=str, default=None)
     parser.add_argument("--route-a-head-ckpt", type=str, default=None)
@@ -466,12 +467,13 @@ def main() -> None:
     idx = rng.choice(len(train_clips), size=min(cfg["route_a"]["calibration_samples"], len(train_clips)), replace=False)
     calib_rows = [train_clips[int(i)] for i in idx]
 
-    exports_dir = MODELS_DIR / "exports" / args.data_subdir
+    etag = args.export_tag or args.data_subdir
+    exports_dir = MODELS_DIR / "exports" / etag
     exports: dict[str, Any] = {}
 
     for key, ckpt_str, ver in [
-        ("route_a_head", args.route_a_head_ckpt, f"kvoice-a1-head-{args.data_subdir}"),
-        ("route_a_unfreeze", args.route_a_ckpt, f"kvoice-a1-unfreeze-{args.data_subdir}"),
+        ("route_a_head", args.route_a_head_ckpt, f"kvoice-a1-head-{etag}"),
+        ("route_a_unfreeze", args.route_a_ckpt, f"kvoice-a1-unfreeze-{etag}"),
     ]:
         if ckpt_str and Path(ckpt_str).exists():
             exports[key] = export_route_a(
@@ -479,7 +481,7 @@ def main() -> None:
             )
 
     if args.route_b_ckpt and Path(args.route_b_ckpt).exists():
-        ver = f"kvoice-b1-pure-{args.data_subdir}"
+        ver = f"kvoice-b1-pure-{etag}"
         exports["route_b1_pure"] = export_route_b(
             Path(args.route_b_ckpt), exports_dir / ver, real_pauses, opset=cfg["route_b"]["onnx_opset"], model_version=ver
         )
@@ -490,7 +492,7 @@ def main() -> None:
         k, ckpt_str = pair.split("=", 1)
         p = Path(ckpt_str)
         if p.exists():
-            ver = f"kvoice-{k.replace('_', '-')}-{args.data_subdir}"
+            ver = f"kvoice-{k.replace('_', '-')}-{etag}"
             exports[k] = export_route_b(
                 p, exports_dir / ver, real_pauses, opset=cfg["route_b"]["onnx_opset"], model_version=ver
             )

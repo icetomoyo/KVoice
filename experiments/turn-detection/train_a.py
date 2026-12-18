@@ -37,13 +37,120 @@ from kvoice_td.metrics import binary_diagnostics, val_or
 from kvoice_td.models_a import WhisperTinyTurnModel, compute_route_a_loss, fit_temperature
 
 
-class RouteAClipDataset(Dataset):
-    """Caches 80x800 Whisper features in RAM/disk for fast multi-epoch RTX 5080 training."""
+def _replace_clip_tail_symmetrically(
+    wav: np.ndarray,
+    rng: np.random.Generator,
+    mode: str = "gaussian",
+) -> np.ndarray:
+    """Replace the trailing silent/pause tail (last 200–360 ms) of ANY clip (pos OR neg!) symmetrically
+    with per-20ms equal-RMS Gaussian noise or pure digital zero silence, eliminating asymmetric noise shortcuts."""
+    out = wav.copy()
+    tail_ms = float(rng.uniform(200.0, 360.0))
+    tail_n = min(len(out) // 3, int(round(tail_ms * SR / 1000.0)))
+    if tail_n < 320:
+        return out
+    s0 = len(out) - tail_n
+    if mode == "zero":
+        out[s0:] = 0.0
+    else:
+        for pos in range(s0, len(out), 320):
+            end = min(pos + 320, len(out))
+            blk = wav[pos:end]
+            rms = float(np.sqrt(np.mean(blk * blk))) if len(blk) else 0.0
+            out[pos:end] = rng.normal(0.0, max(rms, 1e-6), size=len(blk)).astype(np.float32)
+    return np.clip(out, -1.0, 1.0)
 
-    def __init__(self, rows: list[dict[str, Any]], fe: RouteAFeatureExtractor):
-        self.rows = rows
+
+class RouteAClipDataset(Dataset):
+    """Caches 80x800 Whisper features in RAM for fast multi-epoch RTX 5080 training.
+
+    Phase 2.2 upgrades:
+    1. Symmetric tail noise augmentation (`sym_tail_noise_aug=True`): caches both clean AND symmetrically
+       Gaussian/zero-tail augmented feature views for EVERY real clip (both `turn_end=True` and `False`),
+       so adding pure-silence negative clips NEVER creates an asymmetric Gaussian-noise negative bias!
+    2. Optional per-(source, language) capped class balancing (`source_balance_weights=True`, max 4.0x)
+       to neutralize AISHELL-4's 21:1 negative prior skew.
+    """
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        fe: RouteAFeatureExtractor,
+        n_pure_silence: int = 0,
+        sym_tail_noise_aug: bool = False,
+        source_balance_weights: bool = False,
+        is_train: bool = False,
+        seed: int = 42,
+    ):
+        self.rows = list(rows)
         self.fe = fe
         self._cache: dict[int, np.ndarray] = {}
+        self._cache_aug: dict[int, np.ndarray] = {}
+        self.n_pure_silence = n_pure_silence
+        self.sym_tail_noise_aug = sym_tail_noise_aug and is_train
+        self.is_train = is_train
+        self._rng = np.random.default_rng(seed + 1337)
+
+        # Compute optional capped per-(source, language) class balancing weights
+        self.sample_weights: list[float] = [1.0] * len(self.rows)
+        if source_balance_weights and is_train and self.rows:
+            from collections import Counter
+            bucket_counts = Counter((r.get("source", "unk"), r.get("language", "unk"), bool(r["is_turn_end"])) for r in self.rows)
+            for i, r in enumerate(self.rows):
+                src = r.get("source", "unk")
+                lg = r.get("language", "unk")
+                y = bool(r["is_turn_end"])
+                n_same = bucket_counts[(src, lg, y)]
+                n_other = bucket_counts[(src, lg, not y)]
+                if n_same > 0 and n_other > 0:
+                    # Gentle sqrt-balanced weight capped in [0.5, 4.0] so tiny buckets don't explode gradients
+                    ratio = float(np.sqrt((n_same + n_other) / (2.0 * n_same)))
+                    self.sample_weights[i] = float(np.clip(ratio, 0.5, 4.0))
+
+        # Collect a few real low-energy silent tails from real training clips for realistic pure-silence negatives
+        real_rt_segs: list[np.ndarray] = []
+        if n_pure_silence > 0:
+            rng_s = np.random.default_rng(seed + 777)
+            for r in self.rows[:400]:
+                p_a = r.get("audio_path")
+                if p_a and r.get("source") in ("CAiRE/ASCEND", "AISHELL/AISHELL-4", "edinburghcstr/ami"):
+                    try:
+                        w_r, _ = sf.read(p_a, dtype="float32")
+                        if w_r.ndim > 1:
+                            w_r = w_r.mean(axis=-1)
+                        tail = w_r[-int(0.25 * SR) :]
+                        if len(tail) >= int(0.2 * SR) and 1e-5 < float(np.sqrt(np.mean(tail * tail))) < 0.015:
+                            real_rt_segs.append(tail.copy())
+                    except Exception:
+                        pass
+                if len(real_rt_segs) >= 60:
+                    break
+
+            base_idx = len(self.rows)
+            for k in range(n_pure_silence):
+                dur_s = float(rng_s.uniform(0.8, 4.0))
+                n_s = int(dur_s * SR)
+                mode = k % 3
+                if mode == 0:
+                    w = np.zeros(n_s, dtype=np.float32)
+                elif mode == 1 and real_rt_segs:
+                    # Tiled real room-tone from actual microphones
+                    seg = real_rt_segs[int(rng_s.integers(0, len(real_rt_segs)))]
+                    reps = (n_s // len(seg)) + 2
+                    w = np.tile(seg, reps)[:n_s].astype(np.float32)
+                else:
+                    rms = float(10.0 ** rng_s.uniform(-4.5, -2.5))
+                    w = np.clip(rng_s.normal(0.0, rms, size=n_s), -1.0, 1.0).astype(np.float32)
+                self._cache[base_idx + k] = self.fe(w)
+                self.rows.append({
+                    "sample_id": f"route_a_pure_sil_{k}",
+                    "audio_path": "",
+                    "is_turn_end": False,
+                    "language": ("zh", "en", "zh-en")[k % 3],
+                    "source": "synthetic_pure_silence",
+                    "synthetic": True,
+                })
+                self.sample_weights.append(1.0)
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -55,10 +162,19 @@ class RouteAClipDataset(Dataset):
             if wav.ndim > 1:
                 wav = wav.mean(axis=-1)
             self._cache[idx] = self.fe(wav)
+            if self.sym_tail_noise_aug:
+                mode = "gaussian" if (idx % 3 != 0) else "zero"
+                w_aug = _replace_clip_tail_symmetrically(wav, self._rng, mode=mode)
+                self._cache_aug[idx] = self.fe(w_aug)
         r = self.rows[idx]
+        if self.sym_tail_noise_aug and idx in self._cache_aug and self._rng.random() < 0.45:
+            feat = self._cache_aug[idx]
+        else:
+            feat = self._cache[idx]
         return {
-            "input_features": torch.from_numpy(self._cache[idx]),
+            "input_features": torch.from_numpy(feat),
             "label": torch.tensor(1.0 if r["is_turn_end"] else 0.0, dtype=torch.float32),
+            "sample_weight": torch.tensor(self.sample_weights[idx], dtype=torch.float32),
             "language": r["language"],
             "synthetic": bool(r.get("synthetic", False)),
         }
@@ -173,9 +289,10 @@ def train_stage(
         for step, batch in enumerate(train_loader, start=1):
             x = batch["input_features"].to(device, non_blocking=True)
             y = batch["label"].to(device, non_blocking=True)
+            sw = batch["sample_weight"].to(device, non_blocking=True) if "sample_weight" in batch else None
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 logits = model.forward_logits(x)
-                loss = compute_route_a_loss(logits, y, false_cut_weight=false_cut_weight) / grad_accum
+                loss = compute_route_a_loss(logits, y, false_cut_weight=false_cut_weight, sample_weights=sw) / grad_accum
             loss.backward()
             running_loss += float(loss.item()) * grad_accum
             n_batches += 1
@@ -255,7 +372,10 @@ def main() -> None:
     parser.add_argument("--stage1-epochs", type=int, default=None)
     parser.add_argument("--stage2-epochs", type=int, default=None)
     parser.add_argument("--max-train", type=int, default=None)
-    parser.add_argument("--run-name", type=str, default="route_a_phase1_5")
+    parser.add_argument("--mix-pure-silence", type=int, default=0, help="Number of pure-silence/room-noise negative clips (is_turn_end=False)")
+    parser.add_argument("--sym-tail-noise-aug", action="store_true", help="Symmetric Gaussian+zero tail augmentation on BOTH pos & neg clips")
+    parser.add_argument("--source-balance-weights", action="store_true", help="Cap-balanced per-(source,lang) class weighting")
+    parser.add_argument("--run-name", type=str, default="route_a_phase2_2")
     args = parser.parse_args()
 
     ensure_dirs()
@@ -265,18 +385,26 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    print(f"[train_a] Device={device}, bf16={use_bf16}")
+    print(
+        f"[train_a] Device={device}, bf16={use_bf16}, mix_pure_silence={args.mix_pure_silence}, "
+        f"sym_tail_aug={args.sym_tail_noise_aug}, src_balance={args.source_balance_weights}"
+    )
 
     p1_dir = DATA_DIR / args.data_subdir
     train_rows = read_jsonl(p1_dir / "train_clips.jsonl")
     dev_rows = read_jsonl(p1_dir / "dev_clips.jsonl")
     if args.max_train:
         train_rows = train_rows[: args.max_train]
-    print(f"[train_a] Data={args.data_subdir} | train_clips={len(train_rows)}, dev_clips={len(dev_rows)}", flush=True)
+    print(f"[train_a] Data={args.data_subdir} | train_clips={len(train_rows)} (+{args.mix_pure_silence} pure_sil), dev_clips={len(dev_rows)}", flush=True)
 
     fe = RouteAFeatureExtractor(chunk_length=cfg["route_a"]["window_seconds"])
-    train_ds = RouteAClipDataset(train_rows, fe)
-    dev_ds = RouteAClipDataset(dev_rows, fe)
+    train_ds = RouteAClipDataset(
+        train_rows, fe, n_pure_silence=args.mix_pure_silence,
+        sym_tail_noise_aug=args.sym_tail_noise_aug,
+        source_balance_weights=args.source_balance_weights,
+        is_train=True, seed=seed,
+    )
+    dev_ds = RouteAClipDataset(dev_rows, fe, is_train=False)
 
     ra = cfg["route_a"]
     s1_cfg = ra["stage1_head"]

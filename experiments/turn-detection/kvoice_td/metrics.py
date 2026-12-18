@@ -253,12 +253,15 @@ def select_joint_early_endpoint_policy(
     max_wait_candidates_ms: list[float] | None = None,
     max_probes: int | None = None,
     objective: str = "p95_first",
+    max_per_lang_barge_in: float | None = None,
 ) -> dict[str, Any]:
     """Jointly lock (min_silence_ms, threshold, max_wait_ms) on DEV for early-endpoint + timer-fallback strategy.
 
     `objective`:
     - `"p95_first"`: minimizes `(latency_p95_ms, mean_wait_ms, latency_p50_ms)` subject to `turn_barge_in <= target`.
     - `"mean_wait_first"`: minimizes `(mean_wait_ms, latency_p50_ms, latency_p95_ms)` subject to `turn_barge_in <= target`.
+    Optional `max_per_lang_barge_in` prevents one language (e.g. `en`) from exceeding a safety cap by borrowing budget
+    from another language on DEV.
     """
     if min_silence_candidates_ms is None:
         min_silence_candidates_ms = [200.0, 350.0, 550.0]
@@ -286,11 +289,24 @@ def select_joint_early_endpoint_policy(
                 p50 = m["latency_p50_ms"]
                 if br is None or p95 is None or mw_avg is None or p50 is None:
                     continue
-                if br <= target_barge_in:
+                if br <= target_barge_in + 1e-9:
+                    if max_per_lang_barge_in is not None:
+                        lang_ok = True
+                        for lg in ("zh", "en", "zh-en"):
+                            sub = [r for r in res if r["language"] == lg]
+                            if sub:
+                                lbr = aggregate_metrics(sub, timeout_ms=mw)["turn_barge_in_rate"]
+                                if lbr is not None and lbr > max_per_lang_barge_in + 1e-9:
+                                    lang_ok = False
+                                    break
+                        if not lang_ok:
+                            continue
                     cand = {
                         "reachable": True,
                         "objective": objective,
                         "metric_locked": "turn_barge_in_rate",
+                        "target_barge_in_dev": target_barge_in,
+                        "max_per_lang_barge_in_dev": max_per_lang_barge_in,
                         "threshold": thr,
                         "min_silence_ms": ms,
                         "max_wait_ms": mw,

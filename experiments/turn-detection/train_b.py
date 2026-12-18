@@ -135,9 +135,49 @@ def _compute_speech_frame_labels(wav: np.ndarray, n_steps: int, vad: SileroFrame
     return torch.from_numpy(sp), torch.ones(n_steps, dtype=torch.float32)
 
 
+def _augment_pauses_symmetrically(
+    wav: np.ndarray,
+    pauses: list[dict[str, Any]],
+    rng: np.random.Generator,
+    mode: str = "random",
+    prob_gauss: float = 0.40,
+    prob_zero: float = 0.25,
+) -> np.ndarray:
+    """Phase 2.2 multi-view symmetric pause noise augmentation applied IDENTICALLY to BOTH `turn_end` tails
+    AND `mid_turn` internal pauses! Supports deterministic `gaussian` / `zero` views so EVERY training pause
+    is seen under clean room-tone, equal-RMS Gaussian noise, AND pure digital zero silence across epochs!"""
+    out = wav.copy()
+    for p in pauses:
+        if mode == "gaussian":
+            chosen = "gaussian"
+        elif mode == "zero":
+            chosen = "zero"
+        else:
+            r = rng.random()
+            if r < prob_gauss:
+                chosen = "gaussian"
+            elif r < (prob_gauss + prob_zero):
+                chosen = "zero"
+            else:
+                continue
+        s0 = max(0, int(round(float(p["pause_start_ms"]) * SR / 1000.0)))
+        s1 = min(len(out), int(round(float(p["pause_end_ms"]) * SR / 1000.0)))
+        if s1 - s0 < ROUTE_B_FRAME:
+            continue
+        if chosen == "gaussian":
+            for pos in range(s0, s1, ROUTE_B_FRAME):
+                end = min(pos + ROUTE_B_FRAME, s1)
+                blk = wav[pos:end]
+                rms = float(np.sqrt(np.mean(blk * blk))) if len(blk) else 0.0
+                out[pos:end] = rng.normal(0.0, max(rms, 1e-6), size=len(blk)).astype(np.float32)
+        else:
+            out[s0:s1] = 0.0
+    return np.clip(out, -1.0, 1.0)
+
+
 class RouteBSessionDataset(Dataset):
     """Continuous-session dataset with strictly causal features, truncation-safe pause masks,
-    optional Silero frame `p_speech` labels, and optional short-clip / pure-silence mixing."""
+    optional Silero frame `p_speech` labels, symmetric pause noise aug, and optional short-clip / pure-silence mixing."""
 
     def __init__(
         self,
@@ -150,6 +190,7 @@ class RouteBSessionDataset(Dataset):
         vad: SileroFrameVad | None = None,
         short_clip_rows: list[dict[str, Any]] | None = None,
         n_pure_silence: int = 0,
+        sym_pause_noise_aug: bool = False,
         seed: int = 42,
     ):
         self.sessions = sessions
@@ -161,6 +202,7 @@ class RouteBSessionDataset(Dataset):
             "skipped_too_short": 0,
             "mixed_short_clips": 0,
             "mixed_pure_silence": 0,
+            "sym_pause_noise_aug_enabled": int(sym_pause_noise_aug),
         }
         rng = np.random.default_rng(seed)
         rt_pool: list[np.ndarray] = []
@@ -175,7 +217,23 @@ class RouteBSessionDataset(Dataset):
                 if n_steps < 10:
                     continue
                 wav_trim = wav[: n_steps * ROUTE_B_FRAME]
-                feats = frontend(torch.from_numpy(wav_trim).unsqueeze(0)).squeeze(0)
+                # Compute VAD labels on original clean waveform before any pause noise aug!
+                sp_labels, sp_mask = _compute_speech_frame_labels(wav_trim, n_steps, vad)
+                if vad is not None and len(rt_pool) < 400 and (short_clip_rows or n_pure_silence > 0):
+                    t_v, p_v = vad.speech_probs(wav_trim)
+                    rt_pool.extend(collect_room_tone_frames(wav_trim, p_v)[:10])
+
+                feats_clean = frontend(torch.from_numpy(wav_trim).unsqueeze(0)).squeeze(0)
+                feats_gauss = None
+                feats_zero = None
+                if sym_pause_noise_aug:
+                    # Precompute BOTH symmetric equal-RMS Gaussian AND pure digital zero views for EVERY stream!
+                    # During training `__getitem__` samples dynamically across clean (40%) / Gaussian (35%) / zero (25%)
+                    # every epoch so the GRU becomes strictly invariant to pause noise spectrum!
+                    w_g = _augment_pauses_symmetrically(wav_trim, s["pauses"], rng, mode="gaussian")
+                    w_z = _augment_pauses_symmetrically(wav_trim, s["pauses"], rng, mode="zero")
+                    feats_gauss = frontend(torch.from_numpy(w_g).unsqueeze(0)).squeeze(0)
+                    feats_zero = frontend(torch.from_numpy(w_z).unsqueeze(0)).squeeze(0)
 
                 labels, mask, pweights, t_probs, t_mask, eval_points, st = build_pause_supervision_tensors(
                     s["pauses"], n_steps, teacher_soft_map, allowed_teacher_langs, max_pause_sup_ms=max_pause_sup_ms
@@ -183,15 +241,12 @@ class RouteBSessionDataset(Dataset):
                 for k, v in st.items():
                     self.supervision_stats[k] += v
 
-                sp_labels, sp_mask = _compute_speech_frame_labels(wav_trim, n_steps, vad)
-                if vad is not None and len(rt_pool) < 400 and (short_clip_rows or n_pure_silence > 0):
-                    t_v, p_v = vad.speech_probs(wav_trim)
-                    rt_pool.extend(collect_room_tone_frames(wav_trim, p_v)[:10])
-
                 if float(mask.sum().item()) > 0.0:
                     self._items.append({
                         "stream_id": s["stream_id"],
-                        "feats": feats,
+                        "feats": feats_clean,
+                        "feats_gauss": feats_gauss,
+                        "feats_zero": feats_zero,
                         "labels": labels,
                         "mask": mask,
                         "pweights": pweights,
@@ -203,7 +258,7 @@ class RouteBSessionDataset(Dataset):
                         "eval_points": eval_points,
                     })
 
-            # Optional Stage 3 Arm 3: mix balanced short clips (e.g. smart-turn-train) with symmetric noise/room-tone tail
+            # Optional decoupled ablation: mix balanced short clips (`smart-turn-train`) with symmetric tail
             if short_clip_rows:
                 for idx_c, r in enumerate(short_clip_rows):
                     wav, _ = sf.read(r["audio_path"], dtype="float32")
@@ -214,9 +269,11 @@ class RouteBSessionDataset(Dataset):
                     sp_end_ms = len(wav) / SR * 1000.0
                     tail_ms = float(rng.uniform(460.0, 620.0))
                     tail_n = int(round(tail_ms * SR / 1000.0))
-                    # Symmetric tail: 50% real room-tone, 50% low-level Gaussian noise matching clip floor
-                    if rt_pool and rng.random() < 0.5:
+                    mode_t = idx_c % 3 if sym_pause_noise_aug else (idx_c % 2)
+                    if mode_t == 0 and rt_pool:
                         tail = sample_room_tone(rt_pool, tail_n, rng)
+                    elif mode_t == 2:
+                        tail = np.zeros(tail_n, dtype=np.float32)
                     else:
                         rms = float(np.sqrt(np.mean(wav * wav))) * float(rng.uniform(0.005, 0.03))
                         tail = rng.normal(0.0, max(rms, 1e-4), size=tail_n).astype(np.float32)
@@ -254,9 +311,10 @@ class RouteBSessionDataset(Dataset):
                         })
                         self.supervision_stats["mixed_short_clips"] += 1
 
-            # Optional Stage 3 Arm 3: pure silence / room-tone / Gaussian noise negative clips (`p_end=0`, `p_speech=0`)
+            # Optional decoupled ablation (Standards #2 fix): pure-silence / room-tone / Gaussian negative clips
+            # REUSING `build_pause_supervision_tensors` cleanly (capped by `max_pause_sup_ms` + explicit no-speech slices)!
             for k_sil in range(n_pure_silence):
-                dur_s = float(rng.uniform(1.6, 3.5))
+                dur_s = float(rng.uniform(1.6, 3.0))
                 n_steps = int(dur_s * 1000.0 // STEP_MS)
                 n_s = n_steps * ROUTE_B_FRAME
                 mode = k_sil % 3
@@ -268,34 +326,56 @@ class RouteBSessionDataset(Dataset):
                     rms = float(10.0 ** rng.uniform(-4.5, -2.2))
                     w_sil = np.clip(rng.normal(0.0, rms, size=n_s), -1.0, 1.0).astype(np.float32)
                 feats = frontend(torch.from_numpy(w_sil).unsqueeze(0)).squeeze(0)
-                labels = torch.zeros(n_steps, dtype=torch.float32)
-                mask = torch.zeros(n_steps, dtype=torch.float32)
-                pweights = torch.zeros(n_steps, dtype=torch.float32)
-                st_f = min(8, n_steps - 1)
-                mask[st_f:] = 1.0
-                pweights[st_f:] = 1.0 / float(max(1, n_steps - st_f))
-                sp_labels = torch.zeros(n_steps, dtype=torch.float32)
-                sp_mask = torch.ones(n_steps, dtype=torch.float32) if vad is not None else torch.zeros(n_steps, dtype=torch.float32)
-                self._items.append({
-                    "stream_id": f"pure_sil_{k_sil}",
-                    "feats": feats,
-                    "labels": labels,
-                    "mask": mask,
-                    "pweights": pweights,
-                    "t_probs": torch.zeros(n_steps, dtype=torch.float32),
-                    "t_mask": torch.zeros(n_steps, dtype=torch.float32),
-                    "sp_labels": sp_labels,
-                    "sp_mask": sp_mask,
-                    "length": n_steps,
-                    "eval_points": [],
-                })
-                self.supervision_stats["mixed_pure_silence"] += 1
+                # Place non-overlapping negative pseudo-pauses along the silent clip using the SAME supervision helper!
+                sil_pauses = []
+                cur_ms = 0.0
+                while cur_ms + max_pause_sup_ms + 40.0 < dur_s * 1000.0:
+                    sil_pauses.append({
+                        "sample_id": f"pure_sil_{k_sil}_{int(cur_ms)}",
+                        "turn_id": f"pure_sil_{k_sil}",
+                        "pause_start_ms": cur_ms,
+                        "pause_end_ms": cur_ms + max_pause_sup_ms + 20.0,
+                        "is_turn_end": False,
+                        "language": "zh",
+                    })
+                    cur_ms += max_pause_sup_ms
+                labels, mask, pweights, t_probs, t_mask, _, _ = build_pause_supervision_tensors(
+                    sil_pauses, n_steps, None, None, max_pause_sup_ms=max_pause_sup_ms
+                )
+                if float(mask.sum().item()) > 0.0:
+                    sp_labels = torch.zeros(n_steps, dtype=torch.float32)
+                    sp_mask = torch.ones(n_steps, dtype=torch.float32) if vad is not None else torch.zeros(n_steps, dtype=torch.float32)
+                    self._items.append({
+                        "stream_id": f"pure_sil_{k_sil}",
+                        "feats": feats,
+                        "labels": labels,
+                        "mask": mask,
+                        "pweights": pweights,
+                        "t_probs": t_probs,
+                        "t_mask": t_mask,
+                        "sp_labels": sp_labels,
+                        "sp_mask": sp_mask,
+                        "length": n_steps,
+                        "eval_points": [],
+                    })
+                    self.supervision_stats["mixed_pure_silence"] += 1
+
+        self._item_rng = np.random.default_rng(seed + 999)
 
     def __len__(self) -> int:
         return len(self._items)
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
-        return self._items[idx]
+        it = self._items[idx]
+        fg = it.get("feats_gauss")
+        fz = it.get("feats_zero")
+        if fg is not None and fz is not None:
+            r = self._item_rng.random()
+            if r < 0.35:
+                return {**it, "feats": fg}
+            if r < 0.60:
+                return {**it, "feats": fz}
+        return it
 
 
 def collate_sessions(batch: list[dict[str, Any]]) -> dict[str, Any]:
@@ -487,7 +567,7 @@ def run_route_b_training(
     run_tag: str,
     use_distill: bool = False,
 ) -> dict[str, Any]:
-    micro_bs = min(16, cfg_b["effective_batch_size"])
+    micro_bs = min(32 if device.type == "cuda" else 16, cfg_b["effective_batch_size"])
     grad_accum = max(1, cfg_b["effective_batch_size"] // micro_bs)
     train_loader = DataLoader(train_ds, batch_size=micro_bs, shuffle=True, collate_fn=collate_sessions)
     dev_loader = DataLoader(dev_ds, batch_size=micro_bs, shuffle=False, collate_fn=collate_sessions)
@@ -618,20 +698,22 @@ def main() -> None:
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--data-subdir", type=str, default="phase2_0")
     parser.add_argument("--epochs", type=int, default=None)
-    parser.add_argument("--run-name", type=str, default="route_b_phase2_0")
+    parser.add_argument("--seed", type=int, default=None, help="Override random seed for multi-seed ablations")
+    parser.add_argument("--run-name", type=str, default="route_b_phase2_1")
     parser.add_argument("--run-tag", type=str, default="b1_pure")
     parser.add_argument("--ckpt-name", type=str, default="b1_pure_best.pt")
     parser.add_argument("--max-pause-sup-ms", type=float, default=1000.0)
     parser.add_argument("--dual-head", action="store_true", help="Enable auxiliary frame p_speech head using Silero VAD")
     parser.add_argument("--mix-short-clips", type=int, default=0, help="Number of balanced smart-turn short clips to mix")
     parser.add_argument("--mix-pure-silence", type=int, default=0, help="Number of pure-silence/room-tone negative streams")
+    parser.add_argument("--sym-pause-noise-aug", action="store_true", help="Apply symmetric Gaussian/zero-silence aug to BOTH turn_end and mid_turn pauses")
     parser.add_argument("--teacher-ckpt", type=str, default=None)
     parser.add_argument("--teacher-gate-json", type=str, default=None, help="Required certified gate JSON to enable B2")
     args = parser.parse_args()
 
     ensure_dirs()
     cfg = load_config(args.config)
-    seed = cfg["experiment"]["seed"]
+    seed = args.seed if args.seed is not None else cfg["experiment"]["seed"]
     set_seed(seed)
 
     cfg_b = dict(cfg["route_b"])
@@ -640,8 +722,8 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
-        f"[train_b:{args.run_tag}] Device={device}, data={args.data_subdir}, max_pause_sup_ms={args.max_pause_sup_ms}, "
-        f"dual_head={args.dual_head}, mix_short={args.mix_short_clips}, mix_sil={args.mix_pure_silence}",
+        f"[train_b:{args.run_tag}] Device={device}, seed={seed}, data={args.data_subdir}, max_pause_sup_ms={args.max_pause_sup_ms}, "
+        f"dual_head={args.dual_head}, mix_short={args.mix_short_clips}, mix_sil={args.mix_pure_silence}, sym_noise={args.sym_pause_noise_aug}",
         flush=True,
     )
 
@@ -667,16 +749,18 @@ def main() -> None:
                 cand = [r for r in st_clips if r["language"] == lg and bool(r["is_turn_end"]) == lbl]
                 rng_m.shuffle(cand)
                 short_clips.extend(cand[:per_bucket])
-        print(f"[train_b] Prepared {len(short_clips)} balanced smart-turn short clips for Arm 3 mixing.", flush=True)
+        print(f"[train_b] Prepared {len(short_clips)} balanced smart-turn short clips for mixing.", flush=True)
 
+    train_ds_kwargs: dict[str, Any] = {
+        "max_pause_sup_ms": args.max_pause_sup_ms,
+        "vad": vad if args.dual_head else None,
+        "short_clip_rows": short_clips,
+        "n_pure_silence": args.mix_pure_silence,
+        "sym_pause_noise_aug": args.sym_pause_noise_aug,
+        "seed": seed,
+    }
     fe = CausalLogMelFrontend()
-    train_ds = RouteBSessionDataset(
-        sess_train, fe, max_pause_sup_ms=args.max_pause_sup_ms,
-        vad=vad if args.dual_head else None,
-        short_clip_rows=short_clips,
-        n_pure_silence=args.mix_pure_silence,
-        seed=seed,
-    )
+    train_ds = RouteBSessionDataset(sess_train, fe, **train_ds_kwargs)
     dev_ds = RouteBSessionDataset(sess_dev, fe, max_pause_sup_ms=args.max_pause_sup_ms)
     print(f"[train_b] Train supervision stats: {train_ds.supervision_stats}", flush=True)
     print(f"[train_b] Dev supervision stats: {dev_ds.supervision_stats}", flush=True)
@@ -755,9 +839,9 @@ def main() -> None:
         if t_ckpt_path.exists():
             print(f"[train_b] Precomputing offline strictly-causal teacher soft targets ({sorted(allowed_langs)}) ...", flush=True)
             soft_map = precompute_causal_teacher_targets(t_ckpt_path, sess_train, device, allowed_langs)
+            # Phase 2.1 Standards #3 fix: share IDENTICAL dataset kwargs between B1 and B2 distillation!
             train_ds_distill = RouteBSessionDataset(
-                sess_train, fe, teacher_soft_map=soft_map, allowed_teacher_langs=allowed_langs,
-                max_pause_sup_ms=args.max_pause_sup_ms, vad=vad if args.dual_head else None,
+                sess_train, fe, teacher_soft_map=soft_map, allowed_teacher_langs=allowed_langs, **train_ds_kwargs
             )
             set_seed(seed)
             model_b2 = CausalGRUTurnModel(
@@ -788,6 +872,8 @@ def main() -> None:
             "dual_head": args.dual_head,
             "mix_short_clips": args.mix_short_clips,
             "mix_pure_silence": args.mix_pure_silence,
+            "sym_pause_noise_aug": args.sym_pause_noise_aug,
+            "seed": seed,
         },
         "env": collect_env_metadata(),
         "seed": seed,
