@@ -16,7 +16,7 @@
     <rect x="27" y="13" width="3.5" height="12" rx="1.5" fill="#14161A"/>
 
     <text x="50" y="17" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" letter-spacing="0.04em">KVOICE</text>
-    <text x="50" y="33" fill="#525B68" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">kvoice-turn-hybrid-v1 · F3-Plus</text>
+    <text x="50" y="33" fill="#525B68" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">kvoice-turn-hybrid-v2-clean · Zero-SA</text>
 
     <text x="0" y="96" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="33" font-weight="700" letter-spacing="-0.03em">Know When to Speak.</text>
     <text x="0" y="134" fill="#0062CC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="33" font-weight="700" letter-spacing="-0.03em">Never Interrupt.</text>
@@ -26,13 +26,13 @@
 
     <g transform="translate(0, 212)">
       <rect x="0" y="0" width="106" height="26" rx="5" fill="#FFFFFF" stroke="#CFD6E0" stroke-width="1.2"/>
-      <text x="53" y="17" text-anchor="middle" fill="#14161A" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">13.44 MB ONNX</text>
+      <text x="53" y="17" text-anchor="middle" fill="#14161A" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">17.26 MB ONNX</text>
 
-      <rect x="114" y="0" width="92" height="26" rx="5" fill="#FFFFFF" stroke="#CFD6E0" stroke-width="1.2"/>
-      <text x="160" y="17" text-anchor="middle" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">0 PyTorch</text>
+      <rect x="114" y="0" width="98" height="26" rx="5" fill="#FFFFFF" stroke="#CFD6E0" stroke-width="1.2"/>
+      <text x="163" y="17" text-anchor="middle" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">100% Zero-SA</text>
 
-      <rect x="214" y="0" width="108" height="26" rx="5" fill="#FFFFFF" stroke="#CFD6E0" stroke-width="1.2"/>
-      <text x="268" y="17" text-anchor="middle" fill="#14161A" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">&lt; 0.5% CPU</text>
+      <rect x="220" y="0" width="102" height="26" rx="5" fill="#FFFFFF" stroke="#CFD6E0" stroke-width="1.2"/>
+      <text x="271" y="17" text-anchor="middle" fill="#14161A" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">&lt; 0.9% CPU</text>
 
       <rect x="330" y="0" width="74" height="26" rx="5" fill="#EAF2FC" stroke="#0062CC" stroke-width="1.2"/>
       <text x="367" y="17" text-anchor="middle" fill="#0062CC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">zh · en</text>
@@ -90,20 +90,20 @@
       <rect x="854" y="150.0" width="4.5" height="4" rx="2" fill="#525B68" opacity="0.95"/>
 
     <rect x="604" y="72" width="122" height="24" rx="4" fill="#E8F5F3" stroke="#0F766E" stroke-width="1.2"/>
-    <text x="665" y="88" text-anchor="middle" fill="#0F766E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">B1 VETO · WAIT</text>
+    <text x="665" y="88" text-anchor="middle" fill="#0F766E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">B2 VETO · WAIT</text>
     <line x1="648" y1="96" x2="648" y2="136" stroke="#0F766E" stroke-width="1.4" stroke-dasharray="3 2"/>
 
     <line x1="800" y1="68" x2="800" y2="218" stroke="#0062CC" stroke-width="2"/>
     <circle cx="800" cy="152" r="5" fill="#0062CC"/>
     <rect x="738" y="72" width="124" height="24" rx="4" fill="#0062CC"/>
-    <text x="800" y="88" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">END · 815.6 ms</text>
+    <text x="800" y="88" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">END · 860.6 ms</text>
 
     <line x1="496" y1="218" x2="860" y2="218" stroke="#CFD6E0" stroke-width="1.2"/>
     <text x="496" y="236" fill="#525B68" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0 ms</text>
     <text x="612" y="236" fill="#0F766E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600">350 ms pause</text>
-    <text x="762" y="236" fill="#0062CC" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700">816 ms</text>
+    <text x="762" y="236" fill="#0062CC" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700">861 ms</text>
     <text x="860" y="236" text-anchor="end" fill="#525B68" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">1000</text>
 
-    <text x="496" y="261" fill="#525B68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">B1 skips 72.9% pauses · A1 INT8 wakes on 27%</text>
+    <text x="496" y="261" fill="#525B68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">B2 skips 64.2% pauses · A1 INT8 wakes on 36%</text>
   </g>
 </svg>

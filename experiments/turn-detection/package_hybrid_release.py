@@ -1,6 +1,6 @@
 """Build self-contained offline KBot release bundles:
-  - `--variant v2-clean` (default): `models/release/kvoice-turn-hybrid-v2-clean/` (100% ZERO-SA Commercial Clean: MIT + Apache-2.0 + CC-BY-4.0, includes `silero-vad.onnx`, 15.58 MB total)
-  - `--variant v1`                : `models/release/kvoice-turn-hybrid-v1/` (Research edition including ASCEND CC-BY-SA-4.0, 13.44 MB)
+  - `--variant v2-clean` (default): `models/release/kvoice-turn-hybrid-v2-clean/` (100% ZERO-SA Commercial Clean: MIT + Apache-2.0 + CC-BY-4.0, includes `silero-vad.onnx`, 17.26 MB total)
+  - `--variant v1`                : `models/release/kvoice-turn-hybrid-v1/` (Legacy research edition, 13.44 MB)
 
 Zero PyTorch / Transformers / KVoice HTTP dependency at runtime.
 """

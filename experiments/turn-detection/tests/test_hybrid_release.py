@@ -1,10 +1,11 @@
-"""End-to-end verification tests for the standalone KBot release bundle (`kvoice-turn-hybrid-v1`):
+"""End-to-end verification tests for the standalone Zero-SA KBot release bundle (`kvoice-turn-hybrid-v2-clean`):
 1. Zero PyTorch / zero Transformers dependency verified in an isolated subprocess!
 2. Pure-NumPy Whisper Mel frontend matches HF `WhisperFeatureExtractor` to `< 1e-5` (including pure zero silence).
 3. Release bundle loads with SHA-256 verification and reproduces golden `test_vectors.json` within `1e-4`.
 4. `reset()` restores exact zero-state reproducibility (`diff == 0.0`).
 5. Causal guardrails: `min_silence_wait`, `b1_veto` (judge_called=False), `timeout` (judge_called=False),
    and `stale_discarded` when speech resumes or turn generation advances.
+6. Zero-SA / Zero-NC license provenance & bundled `silero-vad.onnx` SHA-256 verification.
 """
 
 from __future__ import annotations
@@ -19,8 +20,8 @@ import numpy as np
 from kvoice_td.common import MODELS_DIR, sha256_file
 from kvoice_td.hybrid import KVoiceHybridTurnDetector, PureNumpyWhisperMel, SR
 
-BUNDLE_DIR = MODELS_DIR / "release" / "kvoice-turn-hybrid-v1"
-BUNDLE_V2_CLEAN = MODELS_DIR / "release" / "kvoice-turn-hybrid-v2-clean"
+BUNDLE_DIR = MODELS_DIR / "release" / "kvoice-turn-hybrid-v2-clean"
+BUNDLE_V2_CLEAN = BUNDLE_DIR
 
 
 def test_zero_torch_and_transformers_import_in_subprocess() -> None:
