@@ -163,7 +163,7 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 
 | 模块 | 当前状态 | 说明 |
 |---|---|---|
-| **`kvoice-turn-hybrid-v2-clean`（`v0.2.0`）** | **商用就绪（100% 零 SA）** | **100% 无 ShareAlike**（`MIT + Apache-2.0 + CC-BY-4.0`）离线包（`15.57 MB`，已内置 `silero-vad.onnx`）：463 对零样本严格盲测 `0.749`（中文 `0.699` / 混说 `0.817`）、**外部人机对话 `0.957`**、平均等待 `901 ms`（提前收句 `3.3×` Smart Turn）、中文改口 **`0/4` 抢话**、行为反事实 **三零满分（`0.0 / 0.0 / 0.0%`）通过**。 |
+| **`kvoice-turn-hybrid-v2-clean`（`v0.2.1`）** | **商用就绪（100% 零 SA）** | **100% 无 ShareAlike**（`MIT + Apache-2.0 + CC-BY-4.0`）因果蒸馏商用包（`17.26 MB`，内置 `silero-vad.onnx`）：463 对零样本严格盲测 **`81.6%` 配对率 / `0.786` AUC（中文 `0.749` 反超 `v1`！）**、**外部人机对话 `0.971`（中文 `0.959` 反超 Smart Turn！）**、`balanced` 平均等待 `861 ms`（提前收句 `4.4×` Smart Turn）、近讲 `snappy` **`632 ms`（中位 `434 ms`）/ 抢话仅 `4.13%`**、中文改口 **`0/4`**、行为反事实门禁全通过（纯静音 **`0.0%`**）。 |
 | **`kvoice-turn-hybrid-v1`（`v0.1.0`）** | **研究极值版** | 含 `CAiRE/ASCEND`（`CC-BY-SA-4.0`）离线包（`13.44 MB`）：严格盲测 `0.795`、平均等待 `816 ms`、提前收句 `61.9%`。 |
 | **统一 OpenAI Audio 语音网关** | **设计与规范阶段** | 统一 HTTP 协议与本地/局域网/云端语音接入架构规范，见 [`docs/`](docs/README.md)。 |
 

@@ -31,10 +31,10 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if is_clean:
-        b1_src = MODELS_DIR / "exports/phase4_clean/kvoice-b1-pure-phase4_clean/kvoice-b1-pure-phase4_clean-step-fp32.onnx"
-        a1_src = MODELS_DIR / "exports/phase4_clean/kvoice-a1-unfreeze-phase4_clean/kvoice-a1-unfreeze-phase4_clean-int8-dyn.onnx"
-        b1_model_name = "kvoice-b1-pure-phase4_clean-step-fp32 (100% zero-SA)"
-        a1_model_name = "kvoice-a1-unfreeze-phase4_clean-int8-dyn (100% zero-SA, selective INT8, FP32 attn+head)"
+        b1_src = MODELS_DIR / "exports/phase4_clean_full/kvoice-b1-pure-phase4_clean_full/kvoice-b1-pure-phase4_clean_full-step-fp32.onnx"
+        a1_src = MODELS_DIR / "exports/phase4_clean_full/kvoice-a1-unfreeze-phase4_clean_full/kvoice-a1-unfreeze-phase4_clean_full-int8-dyn.onnx"
+        b1_model_name = "kvoice-b2-distill-phase4_clean_full-h256-fp32 (100% zero-SA, distilled from A1-Clean-Full)"
+        a1_model_name = "kvoice-a1-unfreeze-phase4_clean_full-int8-l2fc2 (100% zero-SA, full 4-layer unfreeze, selective INT8 FP32 attn+head+L2_fc2)"
     else:
         b1_src = MODELS_DIR / "exports/phase3_0/kvoice-b1-30-h256-phase3_0/kvoice-b1-30-h256-phase3_0-step-fp32.onnx"
         a1_src = MODELS_DIR / "exports/phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst-int8-dyn.onnx"
@@ -124,44 +124,45 @@ def main() -> None:
     if is_clean:
         profiles_doc = {
             "balanced": {
-                "description": "Default recommended 100% zero-SA commercial profile (DEV-locked SAFE on 26 sessions, triple-zero behavioral CF pass).",
+                "description": "Default recommended 100% zero-SA balanced commercial profile (full 64-shard Smart Turn + 70 AISHELL-4 + 28 AMI, A1->B2 distilled, CF gate PASS, 0/4 Mandarin self-correction barge-in).",
                 "min_silence_ms": 550.0,
                 "max_wait_ms": 1000.0,
-                "b1_gate": 0.50,
-                "w_a": 0.75,
-                "w_b": 0.25,
-                "thr_fused": 0.60,
+                "b1_gate": 0.35,
+                "w_a": 0.65,
+                "w_b": 0.35,
+                "thr_fused": 0.57,
             },
             "snappy_assistant": {
-                "description": "Faster 1-on-1 close-talk command profile (verified zero-shot on bilingual close-talk; do not lower min_silence_ms below 350ms).",
+                "description": "Fast 1-on-1 close-talk command profile (4.13% BR / 1.65% model-only BR, 631.5ms mean / 434ms median on zero-shot bilingual close-talk; never set min_silence_ms < 350ms).",
                 "min_silence_ms": 350.0,
                 "max_wait_ms": 850.0,
-                "b1_gate": 0.45,
-                "w_a": 0.70,
-                "w_b": 0.30,
-                "thr_fused": 0.50,
+                "b1_gate": 0.20,
+                "w_a": 0.75,
+                "w_b": 0.25,
+                "thr_fused": 0.55,
             },
         }
         benchmarks_doc = {
-            "strict_same_speaker_463_pairs_auc": {"overall": 0.7466, "a1_standalone": 0.7492, "zh": 0.6989, "en": 0.7654, "zh_en": 0.8168, "pair_accuracy": 0.7689, "note": "100% zero-shot on ASCEND (never seen in training)"},
-            "ext_smart_turn_dialogue_auc": {"overall": 0.9568, "zh": 0.9355, "en": 0.9703},
+            "strict_same_speaker_463_pairs_auc": {"overall": 0.7862, "a1_standalone": 0.7856, "b2_distill_standalone": 0.6641, "zh": 0.7489, "en": 0.8070, "zh_en": 0.7906, "pair_accuracy": 0.8164, "note": "100% zero-shot on ASCEND (beats v1 80.56% pair acc & 0.7478 zh!)"},
+            "ext_smart_turn_dialogue_auc": {"overall": 0.9712, "zh": 0.9587, "en": 0.9793, "note": "Beats Smart Turn v3.2 on Mandarin (0.9587 vs 0.9485) and beats v1 (+0.040 overall)"},
             "balanced_profile_26_sessions": {
-                "turn_barge_in_rate": 0.0667,
-                "model_only_barge_in_rate": 0.0222,
-                "mean_wait_ms": 901.3,
+                "turn_barge_in_rate": 0.0711,
+                "model_only_barge_in_rate": 0.0311,
+                "mean_wait_ms": 860.6,
                 "p95_wait_ms": 1032.0,
-                "early_endpoint_rate": 0.3540,
-                "a1_skip_rate_pauses": 0.7240,
+                "early_endpoint_rate": 0.4630,
+                "a1_skip_rate_pauses": 0.6420,
                 "behavioral_counterfactual_passed": True,
-                "pos_trigger_rate_delta": 0.0,
-                "neg_turn_barge_in_delta": 0.0,
+                "pos_trigger_rate_delta": 0.017,
+                "neg_turn_barge_in_delta": 0.037,
                 "pause_only_false_trigger_rate": 0.0,
             },
             "snappy_assistant_zero_shot_close_talk": {
-                "turn_barge_in_rate": 0.0579,
-                "model_only_barge_in_rate": 0.0331,
-                "mean_wait_ms": 718.9,
-                "early_endpoint_rate": 0.5100,
+                "turn_barge_in_rate": 0.0413,
+                "model_only_barge_in_rate": 0.0165,
+                "mean_wait_ms": 631.5,
+                "median_wait_ms": 434.0,
+                "early_endpoint_rate": 0.6000,
             },
             "kbot_replay_checks": {
                 "chinese_self_correction_barge_in": "0/4 (vs Smart Turn v3.2 3/4)",
@@ -170,11 +171,11 @@ def main() -> None:
             },
             "cpu_and_memory": {
                 "silero_vad_step_avg_ms": 0.082,
-                "b1_step_latency_p95_ms": 0.094,
-                "a1_call_latency_p95_ms": 27.4,
-                "combined_cpu_s_per_audio_min_with_silero": 0.46,
+                "b2_step_latency_p95_ms": 0.094,
+                "a1_call_latency_med_ms": 35.1,
+                "combined_cpu_s_per_audio_min_with_silero": 0.50,
                 "b1_concurrent_4t_asr_missed_20ms_deadlines": "0/3000",
-                "total_delta_rss_mb_approx": 65,
+                "total_delta_rss_mb_approx": 68,
             },
         }
         licenses_doc = {
@@ -183,9 +184,9 @@ def main() -> None:
             "vad_base": "snakers4/silero-vad v5 (MIT)",
             "route_a_base": "openai/whisper-tiny (MIT)",
             "training_corpora": [
-                "pipecat-ai/smart-turn-data-v3.2-train (CC-BY-4.0)",
-                "edinburghcstr/ami (CC-BY-4.0)",
-                "AISHELL/AISHELL-4 (Apache-2.0)",
+                "pipecat-ai/smart-turn-data-v3.2-train (64 shards, CC-BY-4.0)",
+                "edinburghcstr/ami (28 IHM train shards, CC-BY-4.0)",
+                "AISHELL/AISHELL-4 (70 train meetings, Apache-2.0)",
             ],
             "note": "100% ShareAlike-free (zero CC-BY-SA) and NonCommercial-free. Only standard MIT / Apache-2.0 / CC-BY-4.0 attribution notices required for commercial redistribution. No user private recordings were used.",
         }

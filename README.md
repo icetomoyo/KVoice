@@ -163,7 +163,7 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 
 | Module | Status | Overview |
 |---|---|---|
-| **`kvoice-turn-hybrid-v2-clean` (`v0.2.0`)** | **Commercial Ready (Zero-SA)** | **100% ShareAlike-free** (`MIT + Apache-2.0 + CC-BY-4.0`) offline bundle (`15.57 MB`, incl. `silero-vad.onnx`): `0.749` strict blind AUC (zero-shot ASCEND, `zh 0.699 / zh-en 0.817`), **`0.957` dialogue AUC**, `901 ms` mean wait (`3.3×` early endpoint vs Smart Turn), `0/4` Mandarin self-corrections, and **triple-zero (`0.0 / 0.0 / 0.0%`) behavioral CF pass**. |
+| **`kvoice-turn-hybrid-v2-clean` (`v0.2.1`)** | **Commercial Ready (Zero-SA)** | **100% ShareAlike-free** (`MIT + Apache-2.0 + CC-BY-4.0`) distilled bundle (`17.26 MB`, incl. `silero-vad.onnx`): **`81.6%` pair acc / `0.786` strict blind AUC** (zero-shot ASCEND, **`zh 0.749`** beating `v1`!), **`0.971` dialogue AUC (`zh 0.959` beating Smart Turn!)**, `861 ms` balanced wait (`4.4×` early endpoint), **`632 ms` / `4.13%` BR** close-talk `snappy`, `0/4` Mandarin self-corrections, and **CF gate PASS (`0.0%` pure silence)**. |
 | **`kvoice-turn-hybrid-v1` (`v0.1.0`)** | **Research Edition** | Peak close-talk bilingual bundle (`13.44 MB`, incl. `CAiRE/ASCEND` `CC-BY-SA-4.0`): `0.795` strict AUC, `816 ms` mean wait, `61.9%` early endpoint. |
 | **Unified OpenAI Audio Gateway** | **Design & Spec** | Architecture & HTTP contract in [`docs/`](docs/README.md) for accessing local speech models, LAN services, and authorized cloud providers through a single OpenAI-compatible interface. |
 

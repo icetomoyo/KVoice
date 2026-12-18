@@ -184,6 +184,7 @@ class RouteAClipDataset(Dataset):
         probe_matched_tail_ext: bool = True,
         aug_prob: float = 0.60,
         source_balance_weights: bool = False,
+        spec_aug: bool = False,
         is_train: bool = False,
         seed: int = 42,
     ):
@@ -196,6 +197,7 @@ class RouteAClipDataset(Dataset):
         self.sym_tail_noise_aug = sym_tail_noise_aug and is_train
         self.probe_matched_tail_ext = probe_matched_tail_ext
         self.aug_prob = float(np.clip(aug_prob, 0.0, 1.0))
+        self.spec_aug = spec_aug and is_train
         self.is_train = is_train
         self._rng = np.random.default_rng(seed + 1337)
 
@@ -295,6 +297,17 @@ class RouteAClipDataset(Dataset):
                 feat = self._cache_zero[idx]
         else:
             feat = self._cache[idx]
+        if self.spec_aug and r.get("source") != "synthetic_pure_silence" and float(self._rng.random()) < 0.35:
+            feat = feat.copy()
+            # Gentle SpecAugment: 1 freq mask (<=8 bins) + 1 time mask (<=35 frames, strictly outside final 120 frames!)
+            f_w = int(self._rng.integers(2, 9))
+            f0 = int(self._rng.integers(0, max(1, feat.shape[0] - f_w)))
+            fill_v = float(np.mean(feat))
+            feat[f0 : f0 + f_w, :] = fill_v
+            t_w = int(self._rng.integers(8, 36))
+            t_max = max(1, feat.shape[1] - 120 - t_w)
+            t0 = int(self._rng.integers(0, t_max))
+            feat[:, t0 : t0 + t_w] = fill_v
         return {
             "input_features": torch.from_numpy(feat),
             "label": torch.tensor(1.0 if r["is_turn_end"] else 0.0, dtype=torch.float32),
@@ -504,6 +517,8 @@ def main() -> None:
     parser.add_argument("--assistant-mix", action="store_true", help="KBot 1-on-1 assistant-first balanced mix (~77% dialogue/close-talk, ~23% meeting-room stress, ~1:1.1 pos/neg)")
     parser.add_argument("--false-cut-weight", type=float, default=None, help="Override false-cut BCE weight (default from config; e.g. 1.2 for assistant mix)")
     parser.add_argument("--source-balance-weights", action="store_true", help="Cap-balanced per-(source,lang) class weighting")
+    parser.add_argument("--full-unfreeze", action="store_true", help="Stage 2 unfreezes ALL 4 Whisper-Tiny encoder blocks with layer-wise differential LR")
+    parser.add_argument("--spec-aug", action="store_true", help="Apply gentle SpecAugment (preserving trailing 1.2s pause window) during training")
     parser.add_argument("--run-name", type=str, default="route_a_phase2_2")
     args = parser.parse_args()
 
@@ -557,17 +572,17 @@ def main() -> None:
                 ("edinburghcstr/ami", False): 850,
             }
         else:
-            # Zero-SA Commercial Clean Assistant-First Distribution:
-            # Keep every real corpus ~1:1.15 balanced (NEVER 2.3:1 neg-skewed!) so real pauses aren't suppressed!
+            # Zero-SA Commercial Clean Balanced Assistant-First Distribution:
+            # Keep every real corpus ~1:1.35 balanced (strong anti-barge-in hard negatives + full positive recall!)
             n_a4_pos = sum(1 for r in train_rows if r.get("source") == "AISHELL/AISHELL-4" and r["is_turn_end"])
             n_ami_pos = sum(1 for r in train_rows if r.get("source") == "edinburghcstr/ami" and r["is_turn_end"])
             caps = {
                 ("pipecat-ai/smart-turn-data-v3.2-train", True): 99999,
                 ("pipecat-ai/smart-turn-data-v3.2-train", False): 99999,
-                ("AISHELL/AISHELL-4", True): 1800,
-                ("AISHELL/AISHELL-4", False): int(round(max(n_a4_pos, 600) * 1.15)),
-                ("edinburghcstr/ami", True): 1800,
-                ("edinburghcstr/ami", False): int(round(max(n_ami_pos, 600) * 1.15)),
+                ("AISHELL/AISHELL-4", True): 2600,
+                ("AISHELL/AISHELL-4", False): int(round(max(n_a4_pos, 800) * 1.40)),
+                ("edinburghcstr/ami", True): 2600,
+                ("edinburghcstr/ami", False): int(round(max(n_ami_pos, 800) * 1.40)),
             }
         buckets: dict[tuple[str, bool], list[dict[str, Any]]] = {}
         for r in train_rows:
@@ -599,6 +614,7 @@ def main() -> None:
         probe_matched_tail_ext=not args.no_synthetic_tail_ext,
         aug_prob=args.aug_prob,
         source_balance_weights=args.source_balance_weights,
+        spec_aug=args.spec_aug,
         is_train=True, seed=seed,
     )
     dev_ds = RouteAClipDataset(dev_rows, fe, is_train=False)
@@ -650,27 +666,43 @@ def main() -> None:
         save_path=run_dir / "a1_head_only_best.pt",
     )
 
-    # Stage 2: Unfreeze last 2 encoder blocks + differential LR
-    s2_params = model.set_trainable_stage("partial_unfreeze", unfreeze_last_n_layers=s2_cfg["unfreeze_layers"])
-    grad_accum_s2 = max(1, s2_cfg["effective_batch_size"] // s2_cfg["micro_batch_size"])
-    enc_trainable = [p for p in model.encoder.parameters() if p.requires_grad]
-    head_trainable = [
-        p for p in list(model.pool_attention.parameters()) + list(model.classifier.parameters()) if p.requires_grad
-    ]
+    # Stage 2: Unfreeze last 2 encoder blocks OR all 4 blocks with layer-wise differential LR
+    if args.full_unfreeze:
+        s2_params = model.set_trainable_stage("full")
+        grad_accum_s2 = max(1, s2_cfg["effective_batch_size"] // s2_cfg["micro_batch_size"])
+        upper_ids = {id(p) for p in list(model.encoder.layers[-2:].parameters()) + list(model.encoder.layer_norm.parameters())}
+        enc_lower = [p for p in model.encoder.parameters() if p.requires_grad and id(p) not in upper_ids]
+        enc_upper = [p for p in model.encoder.parameters() if p.requires_grad and id(p) in upper_ids]
+        head_trainable = [
+            p for p in list(model.pool_attention.parameters()) + list(model.classifier.parameters()) if p.requires_grad
+        ]
+        s2_param_groups = [
+            {"params": enc_lower, "lr": s2_cfg["encoder_lr"] * 0.5, "weight_decay": s2_cfg["weight_decay"]},
+            {"params": enc_upper, "lr": s2_cfg["encoder_lr"] * 1.5, "weight_decay": s2_cfg["weight_decay"]},
+            {"params": head_trainable, "lr": s2_cfg["head_lr"], "weight_decay": s2_cfg["weight_decay"]},
+        ]
+    else:
+        s2_params = model.set_trainable_stage("partial_unfreeze", unfreeze_last_n_layers=s2_cfg["unfreeze_layers"])
+        grad_accum_s2 = max(1, s2_cfg["effective_batch_size"] // s2_cfg["micro_batch_size"])
+        enc_trainable = [p for p in model.encoder.parameters() if p.requires_grad]
+        head_trainable = [
+            p for p in list(model.pool_attention.parameters()) + list(model.classifier.parameters()) if p.requires_grad
+        ]
+        s2_param_groups = [
+            {"params": enc_trainable, "lr": s2_cfg["encoder_lr"], "weight_decay": s2_cfg["weight_decay"]},
+            {"params": head_trainable, "lr": s2_cfg["head_lr"], "weight_decay": s2_cfg["weight_decay"]},
+        ]
     # Reset temperature to 1.0 before Stage 2 fine-tuning
     model.temperature.fill_(1.0)
     s2_res = train_stage(
         model=model,
-        stage_name="partial_unfreeze",
+        stage_name="full_unfreeze" if args.full_unfreeze else "partial_unfreeze",
         train_loader=train_loader,
         dev_loader=dev_loader,
         device=device,
         use_bf16=use_bf16,
         epochs=s2_epochs,
-        param_groups=[
-            {"params": enc_trainable, "lr": s2_cfg["encoder_lr"], "weight_decay": s2_cfg["weight_decay"]},
-            {"params": head_trainable, "lr": s2_cfg["head_lr"], "weight_decay": s2_cfg["weight_decay"]},
-        ],
+        param_groups=s2_param_groups,
         grad_accum=grad_accum_s2,
         false_cut_weight=fcw,
         save_path=run_dir / "a1_partial_unfreeze_best.pt",

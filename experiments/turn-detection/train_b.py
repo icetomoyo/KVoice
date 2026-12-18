@@ -109,12 +109,22 @@ def build_pause_supervision_tensors(
 
         sid = p["sample_id"]
         lang_ok = (allowed_teacher_langs is None) or (p["language"] in allowed_teacher_langs)
-        if lang_ok and sid in soft_map:
-            for delay_ms, prob in soft_map[sid].items():
-                f_idx = ms_to_consumed_frame(float(p["pause_start_ms"]) + delay_ms)
-                if raw_st_f <= f_idx <= raw_en_f:
-                    t_probs[f_idx] = float(prob)
-                    t_mask[f_idx] = 1.0
+        if lang_ok and sid in soft_map and soft_map[sid]:
+            # Strictly causal step-fill: frame f receives the latest teacher probe with f_probe <= f!
+            probe_pts = sorted(
+                (ms_to_consumed_frame(float(p["pause_start_ms"]) + float(d_ms)), float(prob))
+                for d_ms, prob in soft_map[sid].items()
+            )
+            for f_cur in range(raw_st_f, raw_en_f + 1):
+                chosen_p = None
+                for f_pr, prob in probe_pts:
+                    if f_pr <= f_cur:
+                        chosen_p = prob
+                    else:
+                        break
+                if chosen_p is not None:
+                    t_probs[f_cur] = chosen_p
+                    t_mask[f_cur] = 1.0
 
         rep_f = min(raw_en_f, max(raw_st_f, ms_to_consumed_frame(float(p["pause_start_ms"]) + 240.0)))
         eval_points.append({
@@ -548,18 +558,38 @@ def precompute_causal_teacher_targets(
     sessions: list[dict[str, Any]],
     device: torch.device,
     allowed_langs: set[str],
-    probe_delays_ms: list[int] = [200, 350, 550],
+    probe_delays_ms: list[int] = [180, 320, 480],
+    batch_size: int = 64,
 ) -> dict[str, dict[int, float]]:
     from transformers import WhisperConfig
 
+    t0 = time.perf_counter()
     ckpt = torch.load(teacher_ckpt_path, map_location=device, weights_only=False)
     cfg_w = WhisperConfig.from_dict(ckpt["config_dict"])
     teacher = WhisperTinyTurnModel(cfg_w).to(device)
     teacher.load_state_dict(ckpt["model_state_dict"])
     teacher.eval()
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     fe = RouteAFeatureExtractor(chunk_length=8)
 
     soft_map: dict[str, dict[int, float]] = {}
+    batch_keys: list[tuple[str, int]] = []
+    batch_feats: list[np.ndarray] = []
+    n_scored = 0
+
+    def _flush() -> None:
+        nonlocal n_scored
+        if not batch_feats:
+            return
+        x = torch.from_numpy(np.stack(batch_feats, axis=0)).to(device, non_blocking=True)
+        with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+            probs = teacher(x).float().cpu().view(-1).numpy()
+        for (sid_k, d_k), pr in zip(batch_keys, probs):
+            soft_map.setdefault(sid_k, {})[d_k] = float(pr)
+        n_scored += len(batch_feats)
+        batch_keys.clear()
+        batch_feats.clear()
+
     for s in sessions:
         wav, _ = sf.read(s["audio_path"], dtype="float32")
         if wav.ndim > 1:
@@ -568,7 +598,6 @@ def precompute_causal_teacher_targets(
             if p["language"] not in allowed_langs:
                 continue
             sid = p["sample_id"]
-            soft_map[sid] = {}
             for d_ms in probe_delays_ms:
                 t_ms = p["pause_start_ms"] + d_ms
                 if t_ms > p["pause_end_ms"] - 20.0:
@@ -576,9 +605,13 @@ def precompute_causal_teacher_targets(
                 end_sample = min(len(wav), int(t_ms * SR / 1000.0))
                 if end_sample < int(0.2 * SR):
                     continue
-                prefix = wav[:end_sample]
-                feat = torch.from_numpy(fe(prefix)).unsqueeze(0).to(device)
-                soft_map[sid][d_ms] = float(teacher(feat).item())
+                st_sample = max(0, end_sample - int(8.0 * SR))
+                batch_keys.append((sid, d_ms))
+                batch_feats.append(fe(wav[st_sample:end_sample]))
+                if len(batch_feats) >= batch_size:
+                    _flush()
+    _flush()
+    print(f"[train_b] Precomputed {n_scored} causal teacher soft probes across {len(soft_map)} pauses in {time.perf_counter() - t0:.1f}s!", flush=True)
     del teacher
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -740,6 +773,8 @@ def main() -> None:
     parser.add_argument("--hidden-dim", type=int, default=None, help="Override GRU hidden dim (e.g. 320 for ~1.0M params <= 5MB FP32)")
     parser.add_argument("--teacher-ckpt", type=str, default=None)
     parser.add_argument("--teacher-gate-json", type=str, default=None, help="Required certified gate JSON to enable B2")
+    parser.add_argument("--distill-alpha-soft", type=float, default=None, help="Override soft distillation loss weight (default from config; e.g. 0.35)")
+    parser.add_argument("--skip-b1", action="store_true", help="Skip pure B1 training when running certified B2 distillation directly")
     args = parser.parse_args()
 
     ensure_dirs()
@@ -752,6 +787,9 @@ def main() -> None:
         cfg_b["epochs"] = args.epochs
     if args.hidden_dim is not None:
         cfg_b["hidden_dim"] = args.hidden_dim
+    if args.distill_alpha_soft is not None:
+        cfg_b["distill_alpha_soft"] = float(args.distill_alpha_soft)
+        cfg_b["distill_alpha_hard"] = round(1.0 - float(args.distill_alpha_soft), 4)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
@@ -850,17 +888,19 @@ def main() -> None:
     print(f"[train_b] Smoke overfit check: {smoke_res}", flush=True)
     del smoke_model
 
-    model_b1.to(device)
-    b1_res = run_route_b_training(
-        model=model_b1,
-        train_ds=train_ds,
-        dev_ds=dev_ds,
-        device=device,
-        cfg_b=cfg_b,
-        save_path=run_dir / args.ckpt_name,
-        run_tag=args.run_tag,
-        use_distill=False,
-    )
+    b1_res: dict[str, Any] | None = None
+    if not args.skip_b1:
+        model_b1.to(device)
+        b1_res = run_route_b_training(
+            model=model_b1,
+            train_ds=train_ds,
+            dev_ds=dev_ds,
+            device=device,
+            cfg_b=cfg_b,
+            save_path=run_dir / args.ckpt_name,
+            run_tag=args.run_tag,
+            use_distill=False,
+        )
 
     b2_res: dict[str, Any] | None = None
     t_ckpt_path = Path(args.teacher_ckpt) if args.teacher_ckpt else None
