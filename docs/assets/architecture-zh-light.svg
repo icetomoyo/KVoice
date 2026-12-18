@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 280" width="900" height="280" role="img" aria-label="KVoice F3-Plus 一体化双通路融合架构">
+  <defs>
+    <marker id="arr-m-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#525B68"/>
+    </marker>
+    <marker id="arr-a-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0062CC"/>
+    </marker>
+  </defs>
+  <rect x="0.6" y="0.6" width="898.8" height="278.8" rx="12" fill="#FAFAFA" stroke="#CFD6E0" stroke-width="1.2"/>
+
+  <rect x="20" y="96" width="138" height="84" rx="8" fill="#FFFFFF" stroke="#CFD6E0" stroke-width="1.2"/>
+  <text x="89" y="124" text-anchor="middle" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700">麦克风 16 kHz PCM</text>
+  <text x="89" y="144" text-anchor="middle" fill="#525B68" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">320 采样 / 20 ms</text>
+  <text x="89" y="164" text-anchor="middle" fill="#0F766E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600">+ 现有 Silero VAD</text>
+
+  <path d="M 158 122 L 194 122 L 194 68 L 220 68" fill="none" stroke="#525B68" stroke-width="1.6" marker-end="url(#arr-m-light)"/>
+  <path d="M 158 154 L 194 154 L 194 202 L 220 202" fill="none" stroke="#525B68" stroke-width="1.6" marker-end="url(#arr-m-light)"/>
+
+  <rect x="224" y="24" width="220" height="90" rx="8" fill="#FFFFFF" stroke="#0F766E" stroke-width="1.4"/>
+  <text x="240" y="47" fill="#0F766E" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">阶段 1 · 常驻流式（50 Hz）</text>
+  <text x="240" y="69" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">流式哨兵 B1（FP32 GRU）</text>
+  <text x="240" y="89" fill="#525B68" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">3.31 MB · 0.094 ms P95/步</text>
+  <text x="240" y="106" fill="#333942" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="500">更新 p_b1 + 8 秒环形缓冲</text>
+
+  <rect x="224" y="156" width="220" height="92" rx="8" fill="#FFFFFF" stroke="#CFD6E0" stroke-width="1.2"/>
+  <text x="240" y="179" fill="#525B68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">快速否决门</text>
+  <text x="240" y="200" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700">p_b1 &lt; 0.65 → 现场否决</text>
+  <rect x="240" y="213" width="188" height="23" rx="4" fill="#E9F7EF" stroke="#15803D" stroke-width="1.2"/>
+  <text x="334" y="229" text-anchor="middle" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">直接跳过 72.9% 的 A1 调用</text>
+
+  <line x1="334" y1="114" x2="334" y2="152" stroke="#525B68" stroke-width="1.5" marker-end="url(#arr-m-light)"/>
+
+  <line x1="444" y1="196" x2="494" y2="196" stroke="#0062CC" stroke-width="1.8" marker-end="url(#arr-a-light)"/>
+  <text x="469" y="186" text-anchor="middle" fill="#0062CC" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="700">~27%</text>
+
+  <rect x="498" y="142" width="212" height="106" rx="8" fill="#FFFFFF" stroke="#0062CC" stroke-width="1.5"/>
+  <text x="514" y="164" fill="#0062CC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">阶段 2 · 按需语义终审</text>
+  <text x="514" y="185" fill="#14161A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">语义裁判 A1（选择性 INT8）</text>
+  <text x="514" y="204" fill="#525B68" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">10.06 MB · 27.4 ms · 80-Mel</text>
+  <rect x="514" y="216" width="180" height="23" rx="4" fill="#EAF2FC"/>
+  <text x="604" y="232" text-anchor="middle" fill="#0062CC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">因果保护：推理中重开口即丢弃</text>
+
+  <line x1="710" y1="195" x2="740" y2="195" stroke="#0062CC" stroke-width="1.8" marker-end="url(#arr-a-light)"/>
+  <path d="M 444 68 L 812 68 L 812 130" fill="none" stroke="#525B68" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-m-light)"/>
+  <text x="628" y="59" text-anchor="middle" fill="#525B68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="500">0.40 * p_b1 + 1000 ms 硬超时兜底</text>
+
+  <rect x="744" y="134" width="136" height="114" rx="8" fill="#F2F4F8" stroke="#15803D" stroke-width="1.5"/>
+  <text x="812" y="158" text-anchor="middle" fill="#15803D" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">双模型融合决策</text>
+  <text x="812" y="182" text-anchor="middle" fill="#14161A" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">0.60·A1 + 0.40·B1</text>
+  <text x="812" y="201" text-anchor="middle" fill="#525B68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600">&gt;= 0.60 → 立即收句</text>
+  <rect x="758" y="213" width="108" height="24" rx="5" fill="#15803D"/>
+  <text x="812" y="229" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">提交本轮对话</text>
+</svg>

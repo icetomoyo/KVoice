@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 344" width="900" height="344" role="img" aria-label="KVoice Head-to-Head Benchmark Comparison">
+  <rect x="0.6" y="0.6" width="898.8" height="342.8" rx="12" fill="#000000" stroke="#3A3E48" stroke-width="1.2"/>
+
+  <rect x="12" y="12" width="430" height="320" rx="9" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="26" y="36" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700">Strict Same-Speaker Blind AUC (463 Pairs)</text>
+  <text x="26" y="54" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">Equal pause duration · Pure timer = 0.5000 · Higher is better</text>
+  
+    <text x="26" y="80" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">Overall (463 pairs)</text>
+    <text x="424" y="80" text-anchor="end" fill="#ECFA5C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">+0.1474 vs Smart Turn</text>
+    <rect x="26" y="88" width="173.0" height="11" rx="3" fill="#ECFA5C"/>
+    <text x="207.0" y="97.5" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">0.7945</text>
+    <rect x="26" y="102" width="86.4" height="7" rx="2" fill="#626773"/>
+    <text x="120.4" y="109" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.6471</text>
+    <rect x="26" y="112" width="66.0" height="6" rx="2" fill="#3F434D"/>
+    <text x="100.0" y="119" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.612</text>
+
+    <text x="26" y="134" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">Mandarin (zh)</text>
+    <text x="424" y="134" text-anchor="end" fill="#ECFA5C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">+0.1564 vs Smart Turn</text>
+    <rect x="26" y="142" width="145.6" height="11" rx="3" fill="#ECFA5C"/>
+    <text x="179.6" y="151.5" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">0.7478</text>
+    <rect x="26" y="156" width="53.7" height="7" rx="2" fill="#626773"/>
+    <text x="87.7" y="163" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.5914</text>
+    <rect x="26" y="166" width="51.1" height="6" rx="2" fill="#3F434D"/>
+    <text x="85.1" y="173" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.587</text>
+
+    <text x="26" y="188" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">English (en)</text>
+    <text x="424" y="188" text-anchor="end" fill="#ECFA5C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">+0.1344 vs Smart Turn</text>
+    <rect x="26" y="196" width="184.1" height="11" rx="3" fill="#ECFA5C"/>
+    <text x="218.1" y="205.5" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">0.8134</text>
+    <rect x="26" y="210" width="105.2" height="7" rx="2" fill="#626773"/>
+    <text x="139.2" y="217" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.6790</text>
+    <rect x="26" y="220" width="64.0" height="6" rx="2" fill="#3F434D"/>
+    <text x="98.0" y="227" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.609</text>
+
+    <text x="26" y="242" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">Code-Switch (zh-en)</text>
+    <text x="424" y="242" text-anchor="end" fill="#ECFA5C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">+0.0804 vs Smart Turn</text>
+    <rect x="26" y="250" width="205.3" height="11" rx="3" fill="#ECFA5C"/>
+    <text x="239.3" y="259.5" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">0.8494</text>
+    <rect x="26" y="264" width="158.0" height="7" rx="2" fill="#626773"/>
+    <text x="192.0" y="271" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.7690</text>
+    <rect x="26" y="274" width="158.6" height="6" rx="2" fill="#3F434D"/>
+    <text x="192.6" y="281" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.770</text>
+  <g transform="translate(26, 314)">
+    <rect x="0" y="-8" width="10" height="8" rx="2" fill="#ECFA5C"/>
+    <text x="15" y="0" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600">kvoice-turn-hybrid-v1</text>
+    <rect x="172" y="-8" width="10" height="8" rx="2" fill="#626773"/>
+    <text x="187" y="0" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">Smart Turn v3.2</text>
+    <rect x="304" y="-8" width="10" height="8" rx="2" fill="#3F434D"/>
+    <text x="319" y="0" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">CueLight Nano</text>
+  </g>
+
+  <rect x="458" y="12" width="430" height="170" rx="9" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="476" y="36" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700">26-Session Early Endpoint Rate (Matched Barge-In)</text>
+  <text x="476" y="54" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">balanced profile · Barge-in matched (~6.4% vs 6.2%)</text>
+  
+    <text x="476" y="90" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">kvoice-turn-hybrid-v1</text>
+    <rect x="476" y="96" width="224" height="12" rx="3" fill="#ECFA5C"/>
+    <text x="708" y="106" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">61.9% (5.8×)</text>
+
+    <text x="476" y="123" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">Smart Turn v3.2</text>
+    <rect x="476" y="129" width="39" height="12" rx="3" fill="#626773"/>
+    <text x="523" y="139" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500">10.6%</text>
+
+    <text x="476" y="156" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">CueLight Nano</text>
+    <rect x="476" y="162" width="22" height="12" rx="3" fill="#3F434D"/>
+    <text x="506" y="172" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500">6.0%</text>
+
+  <rect x="458" y="192" width="430" height="140" rx="9" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="476" y="214" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">Mean Wait Latency (Lower is Faster)</text>
+  
+    <text x="476" y="238" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">KVoice (snappy 1-on-1)</text>
+    <rect x="640" y="228" width="92" height="11" rx="3" fill="#4ADE80"/>
+    <text x="740" y="238" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">554 ms</text>
+
+    <text x="476" y="263" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">KVoice (balanced)</text>
+    <rect x="640" y="253" width="136" height="11" rx="3" fill="#ECFA5C"/>
+    <text x="784" y="263" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">815.6 ms</text>
+
+    <text x="476" y="288" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">Smart Turn v3.2</text>
+    <rect x="640" y="278" width="165" height="11" rx="3" fill="#626773"/>
+    <text x="813" y="288" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">994.8 ms</text>
+
+    <text x="476" y="313" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">CueLight Nano</text>
+    <rect x="640" y="303" width="168" height="11" rx="3" fill="#3F434D"/>
+    <text x="816" y="313" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">1010 ms</text>
+</svg>

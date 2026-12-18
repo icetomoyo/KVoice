@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 268" width="900" height="268" role="img" aria-label="Real Mandarin Self-Correction Replay and Counterfactual Safety Gates">
+  <rect x="0.6" y="0.6" width="898.8" height="266.8" rx="12" fill="#000000" stroke="#3A3E48" stroke-width="1.2"/>
+
+  <rect x="12" y="12" width="566" height="244" rx="9" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="28" y="38" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700">Real Mandarin Self-Correction Replay (KBot Rhythm)</text>
+  <text x="28" y="57" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">User pauses mid-sentence to revise a command — should NOT barge in</text>
+
+  <rect x="28" y="76" width="182" height="36" rx="6" fill="#1A1C20" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="119" y="99" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">“帮我订一张明天……”</text>
+
+  <rect x="218" y="76" width="116" height="36" rx="6" fill="#252714" stroke="#ECFA5C" stroke-width="1.2" stroke-dasharray="4 3"/>
+  <text x="276" y="98" text-anchor="middle" fill="#ECFA5C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">HESITATION PAUSE</text>
+
+  <rect x="342" y="76" width="218" height="36" rx="6" fill="#1A1C20" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="451" y="99" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">“哦不对，后天飞上海的票。”</text>
+
+  <line x1="28" y1="130" x2="560" y2="130" stroke="#3A3E48" stroke-width="1.2"/>
+
+  <text x="28" y="159" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600">Smart Turn v3.2</text>
+  <line x1="160" y1="155" x2="276" y2="155" stroke="#FF7A7A" stroke-width="2.5"/>
+  <circle cx="276" cy="155" r="6" fill="#FF7A7A"/>
+  <rect x="292" y="141" width="268" height="28" rx="5" fill="#2B1518" stroke="#FF7A7A" stroke-width="1.2"/>
+  <text x="426" y="159" text-anchor="middle" fill="#FF7A7A" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">✕ 3 / 4 BARGE-INS (p &gt;= 0.98)</text>
+
+  <text x="28" y="207" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">KVoice F3-Plus</text>
+  <line x1="160" y1="203" x2="544" y2="203" stroke="#4ADE80" stroke-width="2.5"/>
+  <circle cx="276" cy="203" r="5" fill="#111214" stroke="#4ADE80" stroke-width="2"/>
+  <circle cx="544" cy="203" r="6" fill="#4ADE80"/>
+  <rect x="292" y="217" width="268" height="26" rx="5" fill="#11281B" stroke="#4ADE80" stroke-width="1.2"/>
+  <text x="426" y="234" text-anchor="middle" fill="#4ADE80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700">✓ 0 / 4 BARGE-INS · WAITS &amp; ENDS CLEANLY</text>
+
+  <rect x="592" y="12" width="296" height="244" rx="9" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="610" y="38" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700">Safety &amp; Counterfactual Gates</text>
+  <text x="610" y="57" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">Pure silence / Gaussian noise / Dual commands</text>
+
+  <rect x="610" y="74" width="260" height="76" rx="7" fill="#1A1C20" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="624" y="95" fill="#DCE0E6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600">Pure-Silence / Pause-Only False Trigger</text>
+  <text x="624" y="132" fill="#4ADE80" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="22" font-weight="700">0.0%</text>
+  <text x="688" y="131" fill="#4ADE80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">PASS</text>
+  <text x="858" y="131" text-anchor="end" fill="#FF7A7A" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Smart Turn: 23.3% ✕</text>
+
+  <rect x="610" y="164" width="260" height="76" rx="7" fill="#1A1C20" stroke="#3A3E48" stroke-width="1.2"/>
+  <text x="624" y="185" fill="#DCE0E6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600">Dual-Command Premature Split Rate</text>
+  <text x="624" y="222" fill="#4ADE80" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="22" font-weight="700">0.0%</text>
+  <text x="688" y="221" fill="#4ADE80" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="700">PASS</text>
+  <text x="858" y="221" text-anchor="end" fill="#FF7A7A" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">CueLight: 25.0% ✕</text>
+</svg>
