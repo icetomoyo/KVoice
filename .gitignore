@@ -1,4 +1,5 @@
 # Experiment runtime artifacts, datasets, model weights, and caches (never commit)
+.vismith/
 .venv/
 __pycache__/
 *.py[cod]

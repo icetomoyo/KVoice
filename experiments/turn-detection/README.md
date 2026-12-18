@@ -6,7 +6,7 @@
 本目录是 KVoice 中英文（普通话 / 英语 / 中英混说）轮次检测 A/B 路线与 **F3-Plus 100% 零 SA 商用一体化融合模型（`kvoice-turn-hybrid-v2-clean`，`v0.2.1`）** 的独立研发、训练、因果蒸馏、评测与离线打包工程。
 完全独立于 KVoice HTTP 网关与 KBot 主程序，不修改 KBot，不采集用户日常语音，不提交原始音频、权重、缓存或检查点到 Git。
 
-设计依据：[docs/research/turn-detection-training.md](../../docs/research/turn-detection-training.md) ｜ 历史 Phase 3.5 双记分牌归档：[PHASE3_5_FINAL_SUMMARY.md](PHASE3_5_FINAL_SUMMARY.md)。
+设计依据：[docs/research/turn-detection-training.md](../../docs/research/turn-detection-training.md) ｜ 历史 Phase 1–3.5 实验报告归档：[reports/PHASE3_5_FINAL_SUMMARY.md](reports/PHASE3_5_FINAL_SUMMARY.md)。
 
 ## 固定上游参考与零 SA 合规矩阵
 

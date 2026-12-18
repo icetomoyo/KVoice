@@ -194,6 +194,6 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 | [`experiments/turn-detection/KBOT_INTEGRATION_GUIDE.md`](experiments/turn-detection/KBOT_INTEGRATION_GUIDE.md) | KBot 一体化离线集成完整指南（`v2-clean`）、张量契约与上线 Checklist |
 | [`experiments/turn-detection/kvoice_td/hybrid.py`](experiments/turn-detection/kvoice_td/hybrid.py) | 零 PyTorch / 零 Transformers 独立运行时实现（`KVoiceHybridTurnDetector`） |
 | [`experiments/turn-detection/README.md`](experiments/turn-detection/README.md) | 零 SA 数据构建、训练、因果蒸馏、评测与导出命令手册 |
-| [`experiments/turn-detection/PHASE3_5_FINAL_SUMMARY.md`](experiments/turn-detection/PHASE3_5_FINAL_SUMMARY.md) | 历史 Phase 3.5 双记分牌完整评测与消融存档 |
+| [`experiments/turn-detection/reports/PHASE3_5_FINAL_SUMMARY.md`](experiments/turn-detection/reports/PHASE3_5_FINAL_SUMMARY.md) | 历史 Phase 1–3.5 研究与消融报告归档 |
 | [`docs/README.md`](docs/README.md) | KVoice 统一 OpenAI Audio 网关设计与协议规范 |
 | [`docs/research/turn-detection-training.md`](docs/research/turn-detection-training.md) | 中英文轮次检测 A/B 路线原始研究与训练设计 |

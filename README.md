@@ -194,6 +194,6 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 | [`experiments/turn-detection/KBOT_INTEGRATION_GUIDE.md`](experiments/turn-detection/KBOT_INTEGRATION_GUIDE.md) | Complete offline KBot integration contract (`v2-clean`), tensor specs &amp; release checklist |
 | [`experiments/turn-detection/kvoice_td/hybrid.py`](experiments/turn-detection/kvoice_td/hybrid.py) | Standalone zero-PyTorch / zero-Transformers `KVoiceHybridTurnDetector` runtime |
 | [`experiments/turn-detection/README.md`](experiments/turn-detection/README.md) | Zero-SA data preparation, training, distillation, evaluation, and export commands |
-| [`experiments/turn-detection/PHASE3_5_FINAL_SUMMARY.md`](experiments/turn-detection/PHASE3_5_FINAL_SUMMARY.md) | Historical Phase 3.5 dual-scorecard evaluation &amp; ablation archive |
+| [`experiments/turn-detection/reports/PHASE3_5_FINAL_SUMMARY.md`](experiments/turn-detection/reports/PHASE3_5_FINAL_SUMMARY.md) | Historical Phase 1–3.5 research &amp; ablation archive |
 | [`docs/README.md`](docs/README.md) | KVoice unified OpenAI-compatible Audio Gateway design &amp; specification |
 | [`docs/research/turn-detection-training.md`](docs/research/turn-detection-training.md) | Original A/B turn-detection training research specification |
