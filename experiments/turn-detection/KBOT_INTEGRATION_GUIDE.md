@@ -1,0 +1,116 @@
+# KBot 一体化本地轮次检测集成指南（`kvoice-turn-hybrid-v1`）
+
+本文档面向 **KBot 客户端集成**，提供可直接纳入 KBot 自带安装包的离线模型资产、完整技术契约、性能/资源实测数据、能力边界与代码接入指南。
+
+- **零 KVoice 依赖**：无需安装或启动 KVoice 服务，纯本地 `onnxruntime` CPU 离线运行。
+- **零 PyTorch / Transformers 依赖**：Python 参考实现 [kvoice_td/hybrid.py](file:///C:/Works/GitProj/KodaX-AI/KVoice/experiments/turn-detection/kvoice_td/hybrid.py) 仅依赖 `numpy` + `onnxruntime`；TypeScript / Node / Rust 也可按本文档契约直接调用 `onnxruntime-node` / `ort`。
+
+---
+
+## 1. 模型包清单与打包位置（总计 `13.44 MB`）
+
+运行 `python package_hybrid_release.py` 可随时一键复现产出目录：
+`experiments/turn-detection/models/release/kvoice-turn-hybrid-v1/`
+
+| 文件名 | 大小 | SHA-256（前 16 位，完整值见 `policy.json`） | 职责 |
+|---|---:|---|---|
+| `sentinel_b1_fp32.onnx` | `3.31 MB` | `df8e7136ee2dbe57` | **20ms 流式哨兵（B1-3.0 h256）**：全程跟跑音频，实时拦截 `72.9%` 的句中停顿与纯静音 |
+| `judge_a1_sel_int8.onnx` | `10.06 MB` | `5cf510cb1d55d38f` | **8s 语义终审裁判（A1-Assistant 选择性 INT8）**：仅在 B1 放行的 `27%` 停顿上按需唤醒 |
+| `whisper_mel_filters.bin` | `0.06 MB` | `039ce818842793b3` | 精确 `(201, 80)` 小端 `float32` Whisper Slaney 梅尔滤波器矩阵（跨语言零误差复现） |
+| `policy.json` | `5.5 KB` | — | 锁定推荐阈值、两档运行配置（`balanced` / `snappy_assistant`）、张量契约与文件校验和 |
+| `test_vectors.json` | `1.6 KB` | — | 跨语言集成验证用黄金输入输出测试向量（`tolerance = 1e-4`） |
+
+---
+
+## 2. 模型能力与诚实边界（给产品与集成方的客观说明）
+
+### 2.1 已经实测验证的能力（单核 CPU，26 场独立真实会话 / 463 对严格盲测）
+
+| 能力维度 | `kvoice-turn-hybrid-v1` (`F3-Plus`) | 开源标杆 `Smart Turn v3.2` | 关键结论 |
+|---|---:|---:|---|
+| **463 对严格同说话人盲测 AUC** | **`0.7945`（配对正确率 `80.6%`）** | `0.6471`（`65.3%`） | 领先 **`+0.1474` AUC**；中文单科 **`0.7478` vs `0.5914`（`+0.1564`）**，英文 `0.8134`，中英混说 `0.8494` |
+| **人机对话完整度 (`ext_smart_turn`)** | `0.9312`（**中文 `0.9442`**） | `0.9777`（中文 `0.9485`） | 中文人机对话完整度基本追平官方大模型 |
+| **26 场真实会话端到端延迟 (`balanced`)** | 平均 **`815.6 ms`** / 提前收句 **`61.9%`** / 抢话 `6.44%` | 平均 `994.8 ms` / 提前收句 `10.6%` / 抢话 `6.22%` | 同等抢话率下快 **`179 ms`**，提前收句率高 **5.8 倍** |
+| **近讲 1 对 1 体验 (`snappy_assistant`)** | 平均 **`554 ms`**（中位 **`411 ms`**）/ 提前收句 **`77%`** | 平均 `776 ms` / 提前收句 `25.5%` | 近距离桌面麦交互明显更干脆 |
+| **中文改口停顿防抢话 (`KBot-rhythm`)** | **`0 / 4` 抢话 ✅** | **`3 / 4` 狂打 `0.98+` 抢话 ❌** | 专门针对中文停顿、续说、改口优化，不乱打断 |
+| **纯静音/底噪抗干扰门禁** | **全部行为门禁通过 ✅**（纯静音误触 **`0.0%`**） | ❌（纯静音误触 `23.3%`） | B1 哨兵彻底堵死静音误触发 |
+| **CPU 与内存开销（单核）** | **~`0.31 CPU秒/分钟`（`< 0.5%` 单核）** / 内存增量 ~`60 MB` | `0.30 CPU秒/分钟` / 内存增量 `50 MB` | **`72.9%` 停顿直接跳过 A1**；4 核满载并发 ASR 下 60s 50Hz 压测 **`0 / 3,000` 超时** |
+
+### 2.2 诚实边界与注意事项
+1. **远场高回声多人会议室仍偏保守**：在 4–8 人远场中文会议（`AISHELL-4`）上，模型以安全为主（`24.7%` 提前收句，其余平稳退回 `1000ms` 兜底，不会乱抢话）。
+2. **不建议把起评静默降到 `< 350ms`**：桌面默认推荐 **`balanced`（`550ms` 起评、`1000ms` 硬兜底）**，双命令 `0%` 句内误切；仅在 1 对 1 纯短指令场景按需切换 `snappy_assistant`（`350ms` 起评、`850ms` 兜底）。
+3. **训练数据协议提醒**：底座 `openai/whisper-tiny` 为 MIT，微调语料包含 `CC-BY-4.0`（Smart Turn / AMI）、`CC-BY-SA-4.0`（ASCEND）与 `Apache-2.0`（AISHELL-4），商业闭源随包分发前请注意核对 `CC-BY-SA-4.0` 署名/共享条款。
+
+---
+
+## 3. 运行时决策流程与接口契约（KBot 接入只需 3 个调用点）
+
+KBot 现有的 **Silero VAD（32ms 帧）** 保持不变，只需把 `kvoice-turn-hybrid-v1` 挂在音频采集链路与 VAD 停顿判断之间：
+
+```text
+麦克风 16kHz Mono PCM
+  ├─► 每 20ms (320 samples) ──► sentinel_b1_fp32.onnx (0.08ms) ──► 更新 p_b1 + 写入 8s 环形缓冲
+  └─► 现有 Silero VAD ──► 当静默时长 vad_silence_ms >= min_silence_ms 时触发检查：
+        1) 若 vad_silence_ms >= max_wait_ms (1000ms) ──► 立即收句 ("timeout")
+        2) 若 p_b1 < b1_gate (0.65)                 ──► 哨兵否决，不唤醒 A1，继续等 ("b1_veto")
+        3) 否则取出 8s 环形缓冲 ──► Whisper 80-Mel ──► judge_a1_sel_int8.onnx (26ms) ──► p_a1
+           ⚠️ 关键因果保护：若 26ms 推理期间 VAD 检测到用户重新开口说话，必须直接丢弃本次结果！
+        4) 若 0.60 * p_a1 + 0.40 * p_b1 >= 0.60     ──► 立即收句 ("hybrid_confirm")
+           否则继续等待下一次检查或 max_wait_ms 兜底 ("judge_wait")
+  └─► 每次收句提交 / TTS 打断 / 麦克风静音切换 ──► 调用 reset() 清空 B1 隐藏状态与 8s 环形缓冲！
+```
+
+### 3.1 ONNX 张量契约（供 TypeScript / Node / Rust / C++ 直接对接）
+
+1. **哨兵 `sentinel_b1_fp32.onnx`（每 20ms 调用一次，单线程 `intraOpNumThreads=1`）**
+   - 输入：
+     - `audio_chunk`: `float32[1, 320]`（`16 kHz` 单声道归一化至 `[-1.0, 1.0]`）
+     - `fe_state`: `float32[1, 240]`（初始全 0，每步传入上一步的 `new_fe_state`）
+     - `h0`: `float32[1, 256]`（初始全 0，每步传入 `new_h0`）
+     - `h1`: `float32[1, 256]`（初始全 0，每步传入 `new_h1`）
+   - 输出：`p_end: float32[1, 1]`、`new_fe_state: float32[1, 240]`、`new_h0: float32[1, 256]`、`new_h1: float32[1, 256]`。
+
+2. **裁判 `judge_a1_sel_int8.onnx`（仅约 27% 停顿按需调用，单线程 `intraOpNumThreads=1`）**
+   - 输入：`input_features: float32[1, 80, 800]`（**与 Smart Turn v3.2 100% 同构**，若 KBot 已有 Smart Turn 的 Whisper 80-Mel 提取器可直接复用！）。
+   - 输出：`p_end: float32[1, 1]`。
+   - **若需在 TypeScript/Rust 自行实现 Whisper 80-Mel（20 行代码，与 HuggingFace 误差 `< 1e-6`）**：
+     1. 取最新 `128,000` 采样（不足 8 秒在**左侧补零**）；
+     2. 零均值单位方差归一化：`x = (x - mean(x)) / sqrt(var(x) + 1e-7)`；
+     3. 两端各做 `200` 点镜像填充（reflect pad），用 400 点周期汉宁窗 `0.5 * (1 - cos(2*pi*n/400))`、步长 `hop=160` 切出前 `800` 帧；
+     4. 每帧做 400 点实数 FFT 取功率谱 `re^2 + im^2` 得 `(800, 201)`，右乘 `whisper_mel_filters.bin` `(201, 80)` 得 `(800, 80)`；
+     5. 取 `log10(max(mel, 1e-10))` 转置为 `(80, 800)`，截断动态范围 `max(v, max_all - 8.0)`，最后 `(v + 4.0) / 4.0` 转 `float32`。
+
+### 3.2 Python 零 PyTorch 极简调用示例
+
+```python
+from kvoice_td.hybrid import KVoiceHybridTurnDetector
+
+detector = KVoiceHybridTurnDetector.from_bundle(
+    "models/release/kvoice-turn-hybrid-v1",
+    profile="balanced",   # 或 "snappy_assistant"
+    threads=1,
+    verify_sha256=True,
+)
+
+# 1. 音频回调（每 20ms = 320 samples @ 16kHz）：
+p_b1 = detector.feed_pcm_20ms(pcm_320_float32)
+
+# 2. Silero VAD 报静默时：
+gen = detector.turn_generation
+decision = detector.check_pause(
+    vad_silence_ms=current_vad_silence_ms,
+    speech_resumed_during_eval=vad_detected_new_speech,
+    expected_generation=gen,
+)
+if decision.should_end:
+    commit_user_turn()
+    detector.reset()
+```
+
+---
+
+## 4. KBot 集成验收 Checklist（上线前 3 步必验）
+
+1. **数值一致性验收**：加载 `test_vectors.json` 中的 `pure_silence_1s` 与 `sine_440hz_0.8s_plus_0.6s_silence`，确认 KBot 运行时输出的 `p_b1` 与 `p_a1` 误差 `<= 1e-4`（证明音频缩放、20ms 切片与 80-Mel 提取完全无误）。
+2. **状态重置验收**：连续两轮对话之间调用 `reset()`，确认不会残留上一句隐藏状态，且若 `A1` 异步推理期间用户续说，结果必须被丢弃。
+3. **默认灰度建议**：首版默认启用 `balanced` 档（`550ms` 起评 / `1000ms` 兜底 / `b1_gate=0.65` / `0.6·A1 + 0.4·B1 >= 0.60`），确认真机体验后再开放 `snappy_assistant` 档切换。
