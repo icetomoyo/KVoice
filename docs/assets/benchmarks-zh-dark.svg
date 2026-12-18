@@ -42,7 +42,7 @@
     <text x="192.6" y="281" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">0.770</text>
   <g transform="translate(26, 314)">
     <rect x="0" y="-8" width="10" height="8" rx="2" fill="#ECFA5C"/>
-    <text x="15" y="0" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600">kvoice-turn-hybrid-v2</text>
+    <text x="15" y="0" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="600">kvoice-turn-hybrid</text>
     <rect x="172" y="-8" width="10" height="8" rx="2" fill="#626773"/>
     <text x="187" y="0" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11" font-weight="500">Smart Turn v3.2</text>
     <rect x="304" y="-8" width="10" height="8" rx="2" fill="#3F434D"/>
@@ -51,9 +51,9 @@
 
   <rect x="458" y="12" width="430" height="170" rx="9" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
   <text x="476" y="36" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700">26 场真实会话提前收句率（同抢话率）</text>
-  <text x="476" y="54" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">balanced 档 · 零 SA 商用版 · 抢话 ~7.1% vs 6.2%</text>
+  <text x="476" y="54" fill="#B0B6C2" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="500">balanced 档 · 抢话率 ~7.1% vs 6.2%</text>
   
-    <text x="476" y="90" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">kvoice-turn-hybrid-v2</text>
+    <text x="476" y="90" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="700">kvoice-turn-hybrid</text>
     <rect x="476" y="96" width="168" height="12" rx="3" fill="#ECFA5C"/>
     <text x="652" y="106" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="12" font-weight="700">46.3% (4.4×)</text>
 

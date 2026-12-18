@@ -7,13 +7,12 @@ License, v. 2.0. If a copy of the MPL was not distributed with this
 file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 ========================================================================
-Third-Party Notices & Zero-SA Model Provenance (`kvoice-turn-hybrid-v2-clean`)
+Third-Party Notices & Model Provenance (`kvoice-turn-hybrid`)
 ========================================================================
 
-The commercial-clean offline turn-detection bundle `kvoice-turn-hybrid-v2-clean`
-(`v0.2.1`) is 100% ShareAlike-free (zero CC-BY-SA) and NonCommercial-free
-(zero CC-BY-NC). It incorporates or was trained exclusively on the following
-permissive and attribution-only upstream assets:
+`kvoice-turn-hybrid` (`v0.2.1`) incorporates or was trained exclusively
+on the following permissive and attribution-only upstream assets
+(no ShareAlike or NonCommercial training data; no private user recordings):
 
 1. Silero VAD v5 (`silero-vad.onnx`)
    - Upstream: https://github.com/snakers4/silero-vad
@@ -39,8 +38,3 @@ permissive and attribution-only upstream assets:
 6. CueLight Nano (open-source streaming baseline reference only)
    - Upstream: https://github.com/sshah03/CueLight
    - License: Apache License, Version 2.0
-
-Note: `CAiRE/ASCEND` (CC-BY-SA-4.0) is strictly excluded from all training of
-`kvoice-turn-hybrid-v2-clean` (0 training clips) and was used solely as an
-untouched offline zero-shot evaluation benchmark. No private user voice
-recordings were collected or used.

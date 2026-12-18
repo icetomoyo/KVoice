@@ -16,7 +16,7 @@
     <rect x="27" y="13" width="3.5" height="12" rx="1.5" fill="#FFFFFF"/>
 
     <text x="50" y="17" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" letter-spacing="0.04em">KVOICE</text>
-    <text x="50" y="33" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">kvoice-turn-hybrid-v2-clean · 零 SA 商用</text>
+    <text x="50" y="33" fill="#B0B6C2" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="500">kvoice-turn-hybrid · F3-Plus</text>
 
     <text x="0" y="96" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="33" font-weight="700" letter-spacing="-0.03em">听懂停顿，</text>
     <text x="0" y="134" fill="#ECFA5C" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="33" font-weight="700" letter-spacing="-0.03em">绝不乱抢话。</text>
@@ -29,7 +29,7 @@
       <text x="53" y="17" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">17.26 MB ONNX</text>
 
       <rect x="114" y="0" width="98" height="26" rx="5" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
-      <text x="163" y="17" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">100% 零 SA</text>
+      <text x="163" y="17" text-anchor="middle" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600">零 PyTorch</text>
 
       <rect x="220" y="0" width="102" height="26" rx="5" fill="#111214" stroke="#3A3E48" stroke-width="1.2"/>
       <text x="271" y="17" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">&lt; 0.9% CPU</text>
