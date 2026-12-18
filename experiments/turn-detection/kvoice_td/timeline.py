@@ -59,6 +59,7 @@ class RawUtterance:
     raw_next_gap_s: float | None = None
     raw_next_filtered: bool = False
     crosstalk_after: bool = False
+    floor_transfer_after: bool = False  # True if another speaker cleanly replies >=250ms after end (valid turn_end, MUST break stream!)
     uncertain_tail: bool = False  # True if trailing boundary may continue in next shard / unobserved timeline
 
 
@@ -374,7 +375,7 @@ def build_unified_timelines(
                 nat_gap_s = 1.6 if u.raw_next_gap_s is None else float(u.raw_next_gap_s)
 
                 # Cap silence inserted between turns inside one stream to 1.6s (preserving >=1.5s turn-end cue)
-                force_break = u.raw_next_filtered or u.crosstalk_after or u.uncertain_tail
+                force_break = u.raw_next_filtered or u.crosstalk_after or u.uncertain_tail or u.floor_transfer_after
                 ins_gap_s = 1.5 if force_break else (min(nat_gap_s, 1.6) if nat_gap_s >= 1.5 else max(0.05, nat_gap_s))
                 if stream_utts and (est_s + u_dur_s + ins_gap_s) > max_stream_s:
                     break
@@ -502,6 +503,7 @@ def build_unified_timelines(
                             "pause_end_ms": rec["next_onset_ms"],
                             "is_turn_end": False,
                             "language": rec["language"],
+                            "source": rec["source"],
                             "scenario": rec["scenario"],
                             "synthetic": False,
                         })
@@ -564,7 +566,7 @@ def build_unified_timelines(
                     "synthetic": False,
                     "source": u.source,
                     "license": u.license,
-                    "scenario": "clean_turn_end",
+                    "scenario": "clean_floor_transfer_end" if u.floor_transfer_after else "clean_turn_end",
                     "text": u.text,
                 }
                 all_pauses.append(rec_end)
@@ -575,6 +577,7 @@ def build_unified_timelines(
                     "pause_end_ms": rec_end["next_onset_ms"],
                     "is_turn_end": True,
                     "language": rec_end["language"],
+                    "source": rec_end["source"],
                     "scenario": rec_end["scenario"],
                     "synthetic": False,
                 })

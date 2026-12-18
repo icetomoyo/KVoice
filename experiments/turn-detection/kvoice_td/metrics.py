@@ -151,7 +151,15 @@ def aggregate_metrics(results: list[dict[str, Any]], timeout_ms: float = 2000.0)
 
     n_neg_turns = len(neg_by_turn)
     barge_in_turns = sum(1 for rs in neg_by_turn.values() if any(r["barge_in"] for r in rs))
+    model_barge_in_turns = sum(
+        1 for rs in neg_by_turn.values() if any(r["barge_in"] and r.get("triggered_by") == "model" for r in rs)
+    )
+    timer_barge_in_turns = sum(
+        1 for rs in neg_by_turn.values() if any(r["barge_in"] and r.get("triggered_by") == "timer_fallback" for r in rs)
+    )
     turn_barge_in_rate = (barge_in_turns / n_neg_turns) if n_neg_turns > 0 else float("nan")
+    model_turn_barge_in_rate = (model_barge_in_turns / n_neg_turns) if n_neg_turns > 0 else float("nan")
+    timer_turn_barge_in_rate = (timer_barge_in_turns / n_neg_turns) if n_neg_turns > 0 else float("nan")
 
     n_neg_pauses = len(neg)
     barge_in_pauses = sum(1 for r in neg if r["barge_in"])
@@ -193,6 +201,10 @@ def aggregate_metrics(results: list[dict[str, Any]], timeout_ms: float = 2000.0)
         "n_neg_pauses": n_neg_pauses,
         "turn_barge_in_count": barge_in_turns,
         "turn_barge_in_rate": round(turn_barge_in_rate, 4) if np.isfinite(turn_barge_in_rate) else None,
+        "model_turn_barge_in_count": model_barge_in_turns,
+        "model_turn_barge_in_rate": round(model_turn_barge_in_rate, 4) if np.isfinite(model_turn_barge_in_rate) else None,
+        "timer_turn_barge_in_count": timer_barge_in_turns,
+        "timer_turn_barge_in_rate": round(timer_turn_barge_in_rate, 4) if np.isfinite(timer_turn_barge_in_rate) else None,
         "pause_barge_in_count": barge_in_pauses,
         "pause_barge_in_rate": round(pause_barge_in_rate, 4) if np.isfinite(pause_barge_in_rate) else None,
         "stale_scores_discarded": stale_total,
@@ -254,14 +266,17 @@ def select_joint_early_endpoint_policy(
     max_probes: int | None = None,
     objective: str = "p95_first",
     max_per_lang_barge_in: float | None = None,
+    max_model_barge_in: float | None = None,
+    max_per_lang_model_barge_in: float | None = None,
 ) -> dict[str, Any]:
     """Jointly lock (min_silence_ms, threshold, max_wait_ms) on DEV for early-endpoint + timer-fallback strategy.
 
     `objective`:
     - `"p95_first"`: minimizes `(latency_p95_ms, mean_wait_ms, latency_p50_ms)` subject to `turn_barge_in <= target`.
     - `"mean_wait_first"`: minimizes `(mean_wait_ms, latency_p50_ms, latency_p95_ms)` subject to `turn_barge_in <= target`.
-    Optional `max_per_lang_barge_in` prevents one language (e.g. `en`) from exceeding a safety cap by borrowing budget
-    from another language on DEV.
+    Optional `max_per_lang_barge_in` caps total per-language barge-in; `max_model_barge_in` and
+    `max_per_lang_model_barge_in` decouple neural-model error budget from timer timeout budget so
+    widening `max_wait_ms` can NEVER be hijacked to pick overly aggressive `min_silence_ms` / loose `threshold`!
     """
     if min_silence_candidates_ms is None:
         min_silence_candidates_ms = [200.0, 350.0, 550.0]
@@ -290,13 +305,21 @@ def select_joint_early_endpoint_policy(
                 if br is None or p95 is None or mw_avg is None or p50 is None:
                     continue
                 if br <= target_barge_in + 1e-9:
-                    if max_per_lang_barge_in is not None:
+                    mbr = m.get("model_turn_barge_in_rate")
+                    if max_model_barge_in is not None and mbr is not None and mbr > max_model_barge_in + 1e-9:
+                        continue
+                    if max_per_lang_barge_in is not None or max_per_lang_model_barge_in is not None:
                         lang_ok = True
                         for lg in ("zh", "en", "zh-en"):
                             sub = [r for r in res if r["language"] == lg]
                             if sub:
-                                lbr = aggregate_metrics(sub, timeout_ms=mw)["turn_barge_in_rate"]
-                                if lbr is not None and lbr > max_per_lang_barge_in + 1e-9:
+                                lm = aggregate_metrics(sub, timeout_ms=mw)
+                                lbr = lm["turn_barge_in_rate"]
+                                lmbr = lm.get("model_turn_barge_in_rate")
+                                if max_per_lang_barge_in is not None and lbr is not None and lbr > max_per_lang_barge_in + 1e-9:
+                                    lang_ok = False
+                                    break
+                                if max_per_lang_model_barge_in is not None and lmbr is not None and lmbr > max_per_lang_model_barge_in + 1e-9:
                                     lang_ok = False
                                     break
                         if not lang_ok:
@@ -307,6 +330,8 @@ def select_joint_early_endpoint_policy(
                         "metric_locked": "turn_barge_in_rate",
                         "target_barge_in_dev": target_barge_in,
                         "max_per_lang_barge_in_dev": max_per_lang_barge_in,
+                        "max_model_barge_in_dev": max_model_barge_in,
+                        "max_per_lang_model_barge_in_dev": max_per_lang_model_barge_in,
                         "threshold": thr,
                         "min_silence_ms": ms,
                         "max_wait_ms": mw,

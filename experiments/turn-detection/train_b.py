@@ -61,6 +61,7 @@ def build_pause_supervision_tensors(
     teacher_soft_map: dict[str, dict[int, float]] | None = None,
     allowed_teacher_langs: set[str] | None = None,
     max_pause_sup_ms: float = 1000.0,
+    source_weight_map: dict[tuple[str, str, bool], float] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[dict[str, Any]], dict[str, int]]:
     """Build strictly truncation-safe, frame-aligned per-frame supervision tensors for a single session.
 
@@ -98,9 +99,12 @@ def build_pause_supervision_tensors(
 
         span = raw_en_f - raw_st_f + 1
         lbl = 1.0 if p["is_turn_end"] else 0.0
+        w_src = 1.0
+        if source_weight_map is not None:
+            w_src = float(source_weight_map.get((str(p.get("source", "unk")), str(p.get("language", "unk")), bool(p["is_turn_end"])), 1.0))
         labels[raw_st_f : raw_en_f + 1] = lbl
         mask[raw_st_f : raw_en_f + 1] = 1.0
-        pweights[raw_st_f : raw_en_f + 1] = 1.0 / float(span)
+        pweights[raw_st_f : raw_en_f + 1] = w_src / float(span)
         stats["supervised_pauses"] += 1
 
         sid = p["sample_id"]
@@ -191,6 +195,7 @@ class RouteBSessionDataset(Dataset):
         short_clip_rows: list[dict[str, Any]] | None = None,
         n_pure_silence: int = 0,
         sym_pause_noise_aug: bool = False,
+        source_balance_weights: bool = False,
         seed: int = 42,
     ):
         self.sessions = sessions
@@ -203,9 +208,30 @@ class RouteBSessionDataset(Dataset):
             "mixed_short_clips": 0,
             "mixed_pure_silence": 0,
             "sym_pause_noise_aug_enabled": int(sym_pause_noise_aug),
+            "source_balance_weights_enabled": int(source_balance_weights),
         }
         rng = np.random.default_rng(seed)
         rt_pool: list[np.ndarray] = []
+
+        # Optional Phase 2.3 per-(source, language, is_turn_end) capped sqrt-balanced pause weights [0.5, 4.0]
+        source_weight_map: dict[tuple[str, str, bool], float] | None = None
+        if source_balance_weights and sessions:
+            from collections import Counter
+            b_counts: Counter[tuple[str, str, bool]] = Counter()
+            for s in sessions:
+                for p in s.get("pauses", []):
+                    b_counts[(str(p.get("source", "unk")), str(p.get("language", "unk")), bool(p["is_turn_end"]))] += 1
+            source_weight_map = {}
+            for (src, lg, y), n_same in b_counts.items():
+                n_other = b_counts[(src, lg, not y)]
+                if n_same > 0 and n_other > 0:
+                    ratio = float(np.sqrt((n_same + n_other) / (2.0 * n_same)))
+                    source_weight_map[(src, lg, y)] = float(np.clip(ratio, 0.5, 4.0))
+                else:
+                    source_weight_map[(src, lg, y)] = 1.0
+            self.source_weight_map = source_weight_map
+        else:
+            self.source_weight_map = {}
 
         frontend.eval()
         with torch.no_grad():
@@ -236,7 +262,8 @@ class RouteBSessionDataset(Dataset):
                     feats_zero = frontend(torch.from_numpy(w_z).unsqueeze(0)).squeeze(0)
 
                 labels, mask, pweights, t_probs, t_mask, eval_points, st = build_pause_supervision_tensors(
-                    s["pauses"], n_steps, teacher_soft_map, allowed_teacher_langs, max_pause_sup_ms=max_pause_sup_ms
+                    s["pauses"], n_steps, teacher_soft_map, allowed_teacher_langs,
+                    max_pause_sup_ms=max_pause_sup_ms, source_weight_map=source_weight_map,
                 )
                 for k, v in st.items():
                     self.supervision_stats[k] += v
@@ -707,6 +734,7 @@ def main() -> None:
     parser.add_argument("--mix-short-clips", type=int, default=0, help="Number of balanced smart-turn short clips to mix")
     parser.add_argument("--mix-pure-silence", type=int, default=0, help="Number of pure-silence/room-tone negative streams")
     parser.add_argument("--sym-pause-noise-aug", action="store_true", help="Apply symmetric Gaussian/zero-silence aug to BOTH turn_end and mid_turn pauses")
+    parser.add_argument("--source-balance-weights", action="store_true", help="Apply capped per-(source,language) class balancing weights [0.5, 4.0]")
     parser.add_argument("--teacher-ckpt", type=str, default=None)
     parser.add_argument("--teacher-gate-json", type=str, default=None, help="Required certified gate JSON to enable B2")
     args = parser.parse_args()
@@ -757,6 +785,7 @@ def main() -> None:
         "short_clip_rows": short_clips,
         "n_pure_silence": args.mix_pure_silence,
         "sym_pause_noise_aug": args.sym_pause_noise_aug,
+        "source_balance_weights": args.source_balance_weights,
         "seed": seed,
     }
     fe = CausalLogMelFrontend()

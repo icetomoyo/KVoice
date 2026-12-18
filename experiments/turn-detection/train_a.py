@@ -37,27 +37,65 @@ from kvoice_td.metrics import binary_diagnostics, val_or
 from kvoice_td.models_a import WhisperTinyTurnModel, compute_route_a_loss, fit_temperature
 
 
+def _generate_pink_noise(n: int, rng: np.random.Generator) -> np.ndarray:
+    if n < 16:
+        return rng.standard_normal(n).astype(np.float32)
+    white = rng.standard_normal(n).astype(np.float64)
+    spec = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(n, d=1.0 / SR)
+    scale = 1.0 / np.sqrt(np.maximum(freqs, 20.0))
+    scale[0] = 0.0
+    pink = np.fft.irfft(spec * scale, n=n).astype(np.float32)
+    rms = float(np.sqrt(np.mean(pink * pink)))
+    return (pink / max(rms, 1e-8)).astype(np.float32)
+
+
 def _replace_clip_tail_symmetrically(
     wav: np.ndarray,
     rng: np.random.Generator,
     mode: str = "gaussian",
+    probe_matched: bool = True,
 ) -> np.ndarray:
-    """Replace the trailing silent/pause tail (last 200–360 ms) of ANY clip (pos OR neg!) symmetrically
-    with per-20ms equal-RMS Gaussian noise or pure digital zero silence, eliminating asymmetric noise shortcuts."""
+    """Phase 2.3 probe-matched symmetric tail augmentation for BOTH `turn_end=True` and `False` clips!
+
+    1. Replaces the trailing 200-350ms tail with equal-RMS white Gaussian, 1/f pink noise, or digital zero.
+    2. When `probe_matched=True`, ALSO appends a label-independent variable extension (0..550ms -> total tail 200..850ms)
+       using the SAME noise mode & tail RMS, matching actual inference probe delays (`350 / 550 / 800ms`) with ZERO
+       silence-duration shortcut between positive and negative classes!
+    """
     out = wav.copy()
-    tail_ms = float(rng.uniform(200.0, 360.0))
-    tail_n = min(len(out) // 3, int(round(tail_ms * SR / 1000.0)))
-    if tail_n < 320:
+    rep_ms = float(rng.uniform(200.0, 350.0))
+    rep_n = min(len(out) // 3, int(round(rep_ms * SR / 1000.0)))
+    if rep_n < 320:
         return out
-    s0 = len(out) - tail_n
+    s0 = len(out) - rep_n
+    tail_ref = wav[s0:]
+    tail_rms = float(np.sqrt(np.mean(tail_ref * tail_ref))) if len(tail_ref) else 1e-4
+    # Cap extension RMS to realistic quiet pause floor so we never append loud speech-level bursts
+    ext_rms = min(max(tail_rms, 1e-5), 0.025)
+
+    ext_n = int(round(float(rng.uniform(0.0, 550.0)) * SR / 1000.0)) if probe_matched else 0
     if mode == "zero":
         out[s0:] = 0.0
+        ext = np.zeros(ext_n, dtype=np.float32)
+    elif mode == "pink":
+        pink_rep = _generate_pink_noise(rep_n, rng)
+        for pos in range(0, rep_n, 320):
+            end = min(pos + 320, rep_n)
+            blk = wav[s0 + pos : s0 + end]
+            rms = float(np.sqrt(np.mean(blk * blk))) if len(blk) else 0.0
+            out[s0 + pos : s0 + end] = pink_rep[pos:end] * max(rms, 1e-6)
+        ext = _generate_pink_noise(ext_n, rng) * ext_rms if ext_n > 0 else np.zeros(0, dtype=np.float32)
     else:
         for pos in range(s0, len(out), 320):
             end = min(pos + 320, len(out))
             blk = wav[pos:end]
             rms = float(np.sqrt(np.mean(blk * blk))) if len(blk) else 0.0
             out[pos:end] = rng.normal(0.0, max(rms, 1e-6), size=len(blk)).astype(np.float32)
+        ext = rng.normal(0.0, ext_rms, size=ext_n).astype(np.float32) if ext_n > 0 else np.zeros(0, dtype=np.float32)
+
+    if len(ext) > 0:
+        out = np.concatenate([out, ext])
     return np.clip(out, -1.0, 1.0)
 
 
@@ -86,6 +124,7 @@ class RouteAClipDataset(Dataset):
         self.fe = fe
         self._cache: dict[int, np.ndarray] = {}
         self._cache_aug: dict[int, np.ndarray] = {}
+        self._cache_zero: dict[int, np.ndarray] = {}
         self.n_pure_silence = n_pure_silence
         self.sym_tail_noise_aug = sym_tail_noise_aug and is_train
         self.is_train = is_train
@@ -163,12 +202,19 @@ class RouteAClipDataset(Dataset):
                 wav = wav.mean(axis=-1)
             self._cache[idx] = self.fe(wav)
             if self.sym_tail_noise_aug:
-                mode = "gaussian" if (idx % 3 != 0) else "zero"
-                w_aug = _replace_clip_tail_symmetrically(wav, self._rng, mode=mode)
-                self._cache_aug[idx] = self.fe(w_aug)
+                # 3-view dynamic caching (clean + Gaussian/pink probe-matched 200-850ms + zero probe-matched 200-850ms)
+                noise_mode = "gaussian" if (idx % 3 != 0) else "pink"
+                self._cache_aug[idx] = self.fe(_replace_clip_tail_symmetrically(wav, self._rng, mode=noise_mode, probe_matched=True))
+                self._cache_zero[idx] = self.fe(_replace_clip_tail_symmetrically(wav, self._rng, mode="zero", probe_matched=True))
         r = self.rows[idx]
-        if self.sym_tail_noise_aug and idx in self._cache_aug and self._rng.random() < 0.45:
-            feat = self._cache_aug[idx]
+        if self.sym_tail_noise_aug and idx in self._cache_aug:
+            u = float(self._rng.random())
+            if u < 0.40:
+                feat = self._cache[idx]
+            elif u < 0.80:
+                feat = self._cache_aug[idx]
+            else:
+                feat = self._cache_zero[idx]
         else:
             feat = self._cache[idx]
         return {

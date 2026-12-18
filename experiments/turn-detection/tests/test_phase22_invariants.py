@@ -111,11 +111,11 @@ def test_source_balance_weights_and_symmetric_tail_aug() -> None:
     aishell_pos_w = w[200]
     assert aishell_pos_w > aishell_neg_w * 3.0, f"Expected minority AISHELL pos upweighted strongly: pos={aishell_pos_w}, neg={aishell_neg_w}"
 
-    # Verify symmetric tail replacement preserves head waveform and only modifies trailing 200-360ms
+    # Verify symmetric tail replacement preserves head waveform and only modifies trailing 200-350ms (when probe_matched=False)
     wav = _tone(1.2)
     rng = np.random.default_rng(42)
-    w_g = _replace_clip_tail_symmetrically(wav, rng, mode="gaussian")
-    w_z = _replace_clip_tail_symmetrically(wav, rng, mode="zero")
+    w_g = _replace_clip_tail_symmetrically(wav, rng, mode="gaussian", probe_matched=False)
+    w_z = _replace_clip_tail_symmetrically(wav, rng, mode="zero", probe_matched=False)
     assert len(w_g) == len(wav) and len(w_z) == len(wav)
     # First 0.6s untouched
     assert np.allclose(w_g[: int(0.6 * SR)], wav[: int(0.6 * SR)])

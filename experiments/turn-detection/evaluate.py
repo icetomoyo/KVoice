@@ -242,6 +242,37 @@ def score_pause_set_streaming(
     return items, bench
 
 
+def replace_segment_per_chunk_pink(
+    wav: np.ndarray,
+    s0: int,
+    s1: int,
+    rng: np.random.Generator,
+    chunk_samples: int = 320,
+) -> np.ndarray:
+    """Replace [s0:s1] with equal-RMS 1/f colored (pink) noise per 20ms block (matches natural mic room-tone tilt)."""
+    out = wav.copy()
+    n_seg = s1 - s0
+    if n_seg < 16:
+        return out
+    white = rng.standard_normal(n_seg).astype(np.float64)
+    spec = np.fft.rfft(white)
+    freqs = np.fft.rfftfreq(n_seg, d=1.0 / SR)
+    scale = 1.0 / np.sqrt(np.maximum(freqs, 20.0))
+    scale[0] = 0.0
+    pink = np.fft.irfft(spec * scale, n=n_seg).astype(np.float32)
+    for off in range(0, n_seg, chunk_samples):
+        end = min(off + chunk_samples, n_seg)
+        blk_orig = wav[s0 + off : s0 + end]
+        blk_p = pink[off:end]
+        rms_o = float(np.sqrt(np.mean(blk_orig * blk_orig))) if len(blk_orig) else 0.0
+        rms_p = float(np.sqrt(np.mean(blk_p * blk_p))) if len(blk_p) else 0.0
+        if rms_p > 1e-8 and rms_o > 0.0:
+            out[s0 + off : s0 + end] = blk_p * (rms_o / rms_p)
+        else:
+            out[s0 + off : s0 + end] = 0.0
+    return np.clip(out, -1.0, 1.0)
+
+
 def run_full_timeline_counterfactuals(
     scorer: Any,
     is_streaming: bool,
@@ -318,31 +349,38 @@ def run_full_timeline_counterfactuals(
             if s1 - s0 < 320:
                 continue
             wav_g = replace_segment_per_chunk_gaussian(wav, s0, s1, rng)
+            wav_pk = replace_segment_per_chunk_pink(wav, s0, s1, rng)
             wav_z = wav.copy()
             wav_z[s0:s1] = 0.0
             so, po = eval_variant(r, wav)
             sg, pg = eval_variant(r, wav_g)
+            spk, ppk = eval_variant(r, wav_pk)
             sz, pz = eval_variant(r, wav_z)
             recs.append({
                 "language": r["language"],
-                "so": so, "sg": sg, "sz": sz,
-                "abs_dg": abs(pg - po), "abs_dz": abs(pz - po),
+                "so": so, "sg": sg, "spk": spk, "sz": sz,
+                "abs_dg": abs(pg - po), "abs_dpk": abs(ppk - po), "abs_dz": abs(pz - po),
             })
         return recs
 
     def summarize_group(recs: list[dict[str, Any]]) -> dict[str, Any]:
         mo = aggregate_metrics([x["so"] for x in recs], timeout_ms=timeout_ms)
         mg = aggregate_metrics([x["sg"] for x in recs], timeout_ms=timeout_ms)
+        mpk = aggregate_metrics([x["spk"] for x in recs], timeout_ms=timeout_ms)
         mz = aggregate_metrics([x["sz"] for x in recs], timeout_ms=timeout_ms)
         dg = np.asarray([x["abs_dg"] for x in recs], dtype=np.float64)
+        dpk = np.asarray([x["abs_dpk"] for x in recs], dtype=np.float64)
         dz = np.asarray([x["abs_dz"] for x in recs], dtype=np.float64)
         return {
             "n_samples": len(recs),
             "orig": mo,
             "equal_energy_gaussian": mg,
+            "equal_energy_pink_diagnostic": mpk,
             "pure_zero_silence": mz,
             "per_sample_abs_delta_gaussian_p50": round(float(np.percentile(dg, 50)), 4) if len(dg) else None,
             "per_sample_abs_delta_gaussian_p95": round(float(np.percentile(dg, 95)), 4) if len(dg) else None,
+            "per_sample_abs_delta_pink_p50": round(float(np.percentile(dpk, 50)), 4) if len(dpk) else None,
+            "per_sample_abs_delta_pink_p95": round(float(np.percentile(dpk, 95)), 4) if len(dpk) else None,
             "per_sample_abs_delta_zero_p50": round(float(np.percentile(dz, 50)), 4) if len(dz) else None,
             "per_sample_abs_delta_zero_p95": round(float(np.percentile(dz, 95)), 4) if len(dz) else None,
         }
@@ -1064,14 +1102,19 @@ def evaluate_model_entry(
         with_dual_replay: bool = False,
         dev_target_br: float | None = None,
         max_per_lang_br: float | None = None,
+        max_model_br: float | None = None,
+        max_per_lang_model_br: float | None = None,
+        min_silence_cands: list[float] | None = None,
     ) -> dict[str, Any]:
         jl = select_joint_early_endpoint_policy(
             dev_items,
             target_barge_in=target_br if dev_target_br is None else dev_target_br,
-            min_silence_candidates_ms=[200.0, 350.0, 550.0],
+            min_silence_candidates_ms=min_silence_cands or [200.0, 350.0, 550.0],
             max_wait_candidates_ms=[600.0, 700.0, 800.0, 900.0, 1000.0, 1100.0, 1200.0, 1500.0, 2000.0],
             objective=obj_name,
             max_per_lang_barge_in=max_per_lang_br,
+            max_model_barge_in=max_model_br,
+            max_per_lang_model_barge_in=max_per_lang_model_br,
         )
         jt, js, jmw = jl["threshold"], jl["min_silence_ms"], jl["max_wait_ms"]
         jes = [simulate_policy_on_item(it, jt, js, jmw) for it in eval_items]
@@ -1111,8 +1154,19 @@ def evaluate_model_entry(
         return out_j
 
     joint_p95 = _eval_joint("p95_first", with_dual_replay=True)
-    # Phase 2.2: Conservative DEV safety lock (DEV overall <= 4.0% AND every language <= 5.5%) to prevent finite-sample Eval overshoot!
-    joint_p95_safe = _eval_joint("p95_first", with_dual_replay=True, dev_target_br=0.04, max_per_lang_br=0.055)
+    # Phase 2.3: Budget-separated SAFE policy lock!
+    # Decouples neural-model barge-in budget (`<= 1.5%` overall, `<= 2.5%` per language) from timer timeout budget,
+    # and enforces `min_silence >= 550ms` for on-demand Route A (preventing freed timer budget from causing 350ms mid-command splits!).
+    safe_min_sils = [350.0, 550.0] if is_streaming else [550.0]
+    joint_p95_safe = _eval_joint(
+        "p95_first",
+        with_dual_replay=True,
+        dev_target_br=0.04,
+        max_per_lang_br=0.055,
+        max_model_br=0.015,
+        max_per_lang_model_br=0.025,
+        min_silence_cands=safe_min_sils,
+    )
     joint_mean = _eval_joint("mean_wait_first", with_dual_replay=False)
 
     curve = sweep_barge_in_latency_curve(eval_items, min_silence_ms=min_sil, timeout_ms=timeout_ms)

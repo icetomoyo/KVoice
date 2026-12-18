@@ -51,9 +51,13 @@ datasets:
         - "train_S/20200623_S_R001S01C01"
         - "train_S/20200624_S_R001S03C01"
         - "train_S/20200701_S_R001S02C01"
+        - "train_L/20200706_L_R001S01C01"
+        - "train_L/20200706_L_R001S02C01"
+        - "train_L/20200706_L_R001S03C01"
       dev:
         - "train_M/20200616_M_R001S01C01"
         - "train_M/20200617_M_R001S08C01"
+        - "train_M/20200616_M_R001S02C01"
       eval:
         - "test/L_R003S01C02"
         - "test/L_R004S01C01"

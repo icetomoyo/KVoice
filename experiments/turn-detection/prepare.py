@@ -167,99 +167,126 @@ def parse_ascend_utterances(cfg: dict[str, Any], train_shards: int = 2) -> list[
     return out
 
 
-def parse_ami_utterances(cfg: dict[str, Any], max_per_split: int = 800) -> list[RawUtterance]:
-    """Parse AMI IHM with FULL-SHARD metadata adjacency (Phase 2.1 Spec #1 fix!).
+def parse_ami_utterances(
+    cfg: dict[str, Any],
+    max_per_split: int = 800,
+    multi_shard: bool = False,
+) -> list[RawUtterance]:
+    """Parse AMI IHM with FULL-SHARD metadata adjacency (Phase 2.1 Spec #1 + Phase 2.3 multi-meeting coverage!).
 
-    1. Reads lightweight metadata (`meeting_id, speaker_id, begin_time, end_time, text`) for the ENTIRE
-       Parquet shard FIRST (no audio decoding yet, zero early `break`!).
-    2. Marks the last meeting in the shard `uncertain_tail=True` (since it may spill into the next shard).
-    3. Selects up to `max_per_split` rows chronologically from complete meetings for audio decoding,
-       while STILL emitting `RawUtterance(..., keep=False, wav=None)` for ALL remaining rows in the shard
-       so `annotate_raw_adjacency()` sees 100% of every speaker's complete meeting timeline!
+    When `multi_shard=True` (Phase 2.3):
+    - Loads ALL 5 validation shards (`dev`, 0 truncated meetings!) and ALL 4 test shards (`eval`, 0 truncated meetings!)
+      plus train shards `0..2`, ensuring >= 14 independent DEV meetings and >= 12 independent EVAL meetings.
+    - Samples chronologically PER MEETING (`max_per_meeting`) so every meeting contributes contiguous speaker runs,
+      while preserving 100% of raw metadata rows across all loaded shards for exact adjacency!
     """
     spec = cfg["datasets"]["ami"]
-    split_files = {
-        "train": "ihm/train-00000-of-00042.parquet",
-        "dev": "ihm/validation-00000-of-00005.parquet",
-        "eval": "ihm/test-00000-of-00004.parquet",
-    }
+    if multi_shard:
+        split_shards = {
+            "train": ([f"ihm/train-{i:05d}-of-00042.parquet" for i in range(3)], True, 1800, 120),
+            "dev":   ([f"ihm/validation-{i:05d}-of-00005.parquet" for i in range(5)], False, 1200, 80),
+            "eval":  ([f"ihm/test-{i:05d}-of-00004.parquet" for i in range(4)], False, 1200, 80),
+        }
+    else:
+        split_shards = {
+            "train": (["ihm/train-00000-of-00042.parquet"], True, max_per_split, max_per_split),
+            "dev":   (["ihm/validation-00000-of-00005.parquet"], True, max_per_split, max_per_split),
+            "eval":  (["ihm/test-00000-of-00004.parquet"], True, max_per_split, max_per_split),
+        }
+
     out: list[RawUtterance] = []
     n_kept = 0
     n_uncertain = 0
-    for role, fn in split_files.items():
-        print(f"[prepare] Scanning full AMI metadata {spec['repo']}/{fn} ...", flush=True)
-        local_p = hf_hub_download(repo_id=spec["repo"], repo_type="dataset", filename=fn, revision=spec["revision"])
-        meta_tbl = pq.read_table(local_p, columns=["meeting_id", "speaker_id", "begin_time", "end_time", "text"])
-        md = meta_tbl.to_pydict()
-        n_rows = len(md["meeting_id"])
-        if n_rows == 0:
+    for role, (shard_fns, has_incomplete_tail, role_cap, per_meeting_cap) in split_shards.items():
+        local_paths = []
+        meta_rows: list[tuple[int, int, str, str, float, float, str]] = []  # (shard_i, row_i, mtg, spk, beg, end, txt)
+        for s_i, fn in enumerate(shard_fns):
+            print(f"[prepare] Scanning full AMI metadata {spec['repo']}/{fn} ...", flush=True)
+            lp = hf_hub_download(repo_id=spec["repo"], repo_type="dataset", filename=fn, revision=spec["revision"])
+            local_paths.append(lp)
+            md = pq.read_table(lp, columns=["meeting_id", "speaker_id", "begin_time", "end_time", "text"]).to_pydict()
+            for r_i in range(len(md["meeting_id"])):
+                meta_rows.append((
+                    s_i, r_i, md["meeting_id"][r_i], md["speaker_id"][r_i],
+                    float(md["begin_time"][r_i]), float(md["end_time"][r_i]), str(md["text"][r_i] or ""),
+                ))
+        if not meta_rows:
             continue
 
-        # The very last meeting appearing at the tail of the shard may continue into shard 1 -> uncertain_tail!
-        trailing_meeting = md["meeting_id"][-1]
-        complete_meetings = sorted({m for m in md["meeting_id"] if m != trailing_meeting})
+        trailing_meeting = meta_rows[-1][2] if has_incomplete_tail else None
+        complete_meetings = sorted({m[2] for m in meta_rows if m[2] != trailing_meeting})
 
-        # Select up to `max_per_split` rows chronologically from complete meetings (preserving contiguous runs!)
-        cand_indices = [
-            i for i in range(n_rows)
-            if md["meeting_id"][i] in complete_meetings
-            and 0.4 <= (float(md["end_time"][i]) - float(md["begin_time"][i])) <= 15.0
-        ]
-        cand_indices.sort(key=lambda i: (md["meeting_id"][i], md["speaker_id"][i], float(md["begin_time"][i]), i))
-        decode_set = set(cand_indices[:max_per_split])
+        # Select balanced contiguous chronological runs per complete meeting!
+        by_mtg: dict[str, list[tuple[int, int, str, float]]] = defaultdict(list)
+        for s_i, r_i, mtg, spk, beg, end, _ in meta_rows:
+            if mtg in complete_meetings and 0.4 <= (end - beg) <= 15.0:
+                by_mtg[mtg].append((s_i, r_i, spk, beg))
+        decode_set: set[tuple[int, int]] = set()
+        for mtg in complete_meetings:
+            rows_m = by_mtg[mtg]
+            rows_m.sort(key=lambda x: (x[2], x[3], x[0], x[1]))
+            for x in rows_m[:per_meeting_cap]:
+                if len(decode_set) < role_cap:
+                    decode_set.add((x[0], x[1]))
 
-        # Second pass: stream Parquet batches and ONLY decode audio bytes for `decode_set`;
-        # ALL other rows in the entire shard are still preserved as `keep=False, wav=None` for exact adjacency!
-        pf = pq.ParquetFile(local_p)
-        row_i = 0
-        for batch in pf.iter_batches(batch_size=256):
-            bd = batch.to_pydict()
-            nb = len(bd["meeting_id"])
-            for j in range(nb):
-                idx = row_i
-                row_i += 1
-                raw_m = bd["meeting_id"][j]
-                m_id = f"ami:mtg:{raw_m}"
-                s_id = f"ami:spk:{bd['speaker_id'][j]}"
-                begin_s = float(bd["begin_time"][j])
-                end_s = float(bd["end_time"][j])
-                is_uncertain = (raw_m == trailing_meeting)
-                if is_uncertain:
-                    n_uncertain += 1
+        print(
+            f"[prepare] AMI {role}: complete_meetings={len(complete_meetings)}, total_meta={len(meta_rows)}, "
+            f"scheduled_decode={len(decode_set)}, trailing_uncertain={trailing_meeting}",
+            flush=True,
+        )
 
-                wav: np.ndarray | None = None
-                keep = False
-                dur_s = max(0.05, end_s - begin_s)
-                if idx in decode_set and not is_uncertain:
-                    try:
-                        arr, sr = decode_audio_struct(bd["audio"][j])
-                        wav_cand = to_mono_16k(arr, sr)
-                        dur_s = len(wav_cand) / SR
-                        if 0.4 <= dur_s <= 15.0:
-                            wav = wav_cand
-                            keep = True
-                            n_kept += 1
-                    except Exception:
-                        keep = False
+        # Second pass: decode ONLY `decode_set`, emit ALL rows with `keep=False, wav=None` for exact adjacency!
+        for s_i, lp in enumerate(local_paths):
+            pf = pq.ParquetFile(lp)
+            row_i = 0
+            for batch in pf.iter_batches(batch_size=256):
+                bd = batch.to_pydict()
+                nb = len(bd["meeting_id"])
+                for j in range(nb):
+                    idx = row_i
+                    row_i += 1
+                    raw_m = bd["meeting_id"][j]
+                    m_id = f"ami:mtg:{raw_m}"
+                    s_id = f"ami:spk:{bd['speaker_id'][j]}"
+                    begin_s = float(bd["begin_time"][j])
+                    end_s = float(bd["end_time"][j])
+                    is_uncertain = (trailing_meeting is not None and raw_m == trailing_meeting)
+                    if is_uncertain:
+                        n_uncertain += 1
 
-                out.append(RawUtterance(
-                    utt_id=f"ami_{idx}",
-                    turn_id=f"{m_id}:{s_id}:{idx}",
-                    source=spec["repo"],
-                    license=spec["license"],
-                    split=role,
-                    raw_session_id=m_id,
-                    raw_speaker_id=s_id,
-                    language="en",
-                    start_s=begin_s,
-                    end_s=max(end_s, begin_s + dur_s),
-                    text=str(bd["text"][j] or ""),
-                    wav=wav,
-                    keep=keep,
-                    uncertain_tail=is_uncertain,
-                ))
+                    wav: np.ndarray | None = None
+                    keep = False
+                    dur_s = max(0.05, end_s - begin_s)
+                    if (s_i, idx) in decode_set and not is_uncertain:
+                        try:
+                            arr, sr = decode_audio_struct(bd["audio"][j])
+                            wav_cand = to_mono_16k(arr, sr)
+                            dur_s = len(wav_cand) / SR
+                            if 0.4 <= dur_s <= 15.0:
+                                wav = wav_cand
+                                keep = True
+                                n_kept += 1
+                        except Exception:
+                            keep = False
+
+                    out.append(RawUtterance(
+                        utt_id=f"ami_s{s_i}_{idx}",
+                        turn_id=f"{m_id}:{s_id}:s{s_i}:{idx}",
+                        source=spec["repo"],
+                        license=spec["license"],
+                        split=role,
+                        raw_session_id=m_id,
+                        raw_speaker_id=s_id,
+                        language="en",
+                        start_s=begin_s,
+                        end_s=max(end_s, begin_s + dur_s),
+                        text=str(bd["text"][j] or ""),
+                        wav=wav,
+                        keep=keep,
+                        uncertain_tail=is_uncertain,
+                    ))
     print(
-        f"[prepare] Parsed AMI (full-shard adjacency): total_raw={len(out)}, kept={n_kept}, "
+        f"[prepare] Parsed AMI (multi_shard={multi_shard}): total_raw={len(out)}, kept={n_kept}, "
         f"preserved_filtered={len(out)-n_kept}, trailing_meeting_uncertain={n_uncertain}",
         flush=True,
     )
@@ -340,17 +367,24 @@ def parse_aishell4_utterances(
                 dur_s = xmax - xmin
                 raw_spk = f"aishell4:{spk_group}:{spk}"
 
-                # Check overlap with any OTHER speaker during [xmin, xmax] or within 1.5s after xmax
+                # Phase 2.3 clean floor-transfer vs true overlap/interruption:
+                # - Overlap during [xmin, xmax]: drop utterance (`has_overlap=True`, keep=False).
+                # - Immediate cut-in within 250ms after xmax: `xtalk_after=True` (excluded from turn_end + breaks stream).
+                # - Clean floor transfer (`o_min >= xmax + 0.25` and `< xmax + 1.5`): valid turn_end when same speaker
+                #   remains silent >= 1.5s, AND sets `floor_transfer_after=True` so stream ALWAYS breaks cleanly!
                 has_overlap = False
                 xtalk_after = False
+                floor_transfer_after = False
                 for o_spk, o_min, o_max in active_spans:
                     if o_spk == spk:
                         continue
                     if o_min < xmax and o_max > xmin:
                         has_overlap = True
                         break
-                    if o_min < xmax + 1.5 and o_max > xmax:
+                    if o_min < xmax + 0.25 and o_max > xmax:
                         xtalk_after = True
+                    elif o_min < xmax + 1.5 and o_max > xmax:
+                        floor_transfer_after = True
 
                 is_noise = ("<%>" in text) or ("<SIL>" in text)
                 keep = (not has_overlap) and (not is_noise) and (0.5 <= dur_s <= 18.0)
@@ -384,6 +418,7 @@ def parse_aishell4_utterances(
                     wav=wav_seg,
                     keep=keep,
                     crosstalk_after=xtalk_after,
+                    floor_transfer_after=floor_transfer_after,
                 ))
             del wav_full
 
@@ -467,6 +502,7 @@ def main() -> None:
     parser.add_argument("--smart-turn-test-per-lang", type=int, default=250)
     parser.add_argument("--ascend-train-shards", type=int, default=2)
     parser.add_argument("--ami-max-per-split", type=int, default=800)
+    parser.add_argument("--ami-multi-shard", action="store_true", help="Load ALL AMI validation(5) + test(4) shards + 3 train shards for >=12 independent meetings per split")
     parser.add_argument("--aishell4-train-meetings", type=int, default=3)
     parser.add_argument("--aishell4-dev-meetings", type=int, default=2)
     parser.add_argument("--aishell4-eval-meetings", type=int, default=4)
@@ -490,7 +526,7 @@ def main() -> None:
     )
     raw_utts = (
         parse_ascend_utterances(cfg, train_shards=args.ascend_train_shards)
-        + parse_ami_utterances(cfg, max_per_split=args.ami_max_per_split)
+        + parse_ami_utterances(cfg, max_per_split=args.ami_max_per_split, multi_shard=args.ami_multi_shard)
         + parse_aishell4_utterances(
             cfg,
             train_meetings=args.aishell4_train_meetings,
@@ -518,8 +554,10 @@ def main() -> None:
     )
 
     # Deduplicated complete-turn sampling with transparent overlap & speaker-count disclosure
-    dev_real_pauses, dev_acct = sample_deduplicated_turns(dv_p, {"zh": 240, "en": 160, "zh-en": 120}, seed=seed)
-    eval_real_pauses, eval_acct = sample_deduplicated_turns(ev_p, {"zh": 400, "en": 200, "zh-en": 150}, seed=seed + 1)
+    dev_budgets = {"zh": 300, "en": 300, "zh-en": 120} if args.ami_multi_shard else {"zh": 240, "en": 160, "zh-en": 120}
+    eval_budgets = {"zh": 400, "en": 350, "zh-en": 150} if args.ami_multi_shard else {"zh": 400, "en": 200, "zh-en": 150}
+    dev_real_pauses, dev_acct = sample_deduplicated_turns(dv_p, dev_budgets, seed=seed)
+    eval_real_pauses, eval_acct = sample_deduplicated_turns(ev_p, eval_budgets, seed=seed + 1)
 
     # Phase 2.1 PRIMARY hard eval: STRICT within-(source, raw_session_id, raw_speaker_id) matched-duration set!
     # Built from the FULL clean eval pool `ev_p` so we maximize same-speaker/same-session pairs across all sources!
