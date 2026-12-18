@@ -1,6 +1,7 @@
 # KVoice 中英文轮次检测实验（`experiments/turn-detection`）
 
 > 仓库总览与开源标杆对比见：[English README](../../README.md) | [简体中文 README](../../README.zh-CN.md)  
+> **预训练离线权重（17.26 MB，100% 零 SA，MPL-2.0）**：[HuggingFace](https://huggingface.co/icetomoyo/kvoice-turn-hybrid-v2-clean) | [ModelScope（国内高速镜像）](https://modelscope.cn/models/icetomoyo/kvoice-turn-hybrid-v2-clean)  
 > **KBot 100% 零 SA 一体化离线交付指南**见：[KBOT_INTEGRATION_GUIDE.md](KBOT_INTEGRATION_GUIDE.md)
 
 本目录是 KVoice 中英文（普通话 / 英语 / 中英混说）轮次检测 A/B 路线与 **F3-Plus 100% 零 SA 商用一体化融合模型（`kvoice-turn-hybrid-v2-clean`，`v0.2.1`）** 的独立研发、训练、因果蒸馏、评测与离线打包工程。

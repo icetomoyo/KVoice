@@ -9,8 +9,9 @@
 <br />
 
 <p>
-  <img alt="Offline Bundle 17.26 MB ONNX" src="https://img.shields.io/badge/Offline%20Bundle-17.26%20MB%20ONNX-0062CC?style=flat-square" />
-  <img alt="License 100% Zero-SA Commercial" src="https://img.shields.io/badge/License-100%25%20Zero--SA%20Commercial-15803D?style=flat-square" />
+  <a href="https://huggingface.co/icetomoyo/kvoice-turn-hybrid-v2-clean"><img alt="HuggingFace Weights" src="https://img.shields.io/badge/HuggingFace-Weights%20(17.26%20MB)-FFD21E?style=flat-square&logo=huggingface&logoColor=14161A" /></a>
+  <a href="https://modelscope.cn/models/icetomoyo/kvoice-turn-hybrid-v2-clean"><img alt="ModelScope Mirror" src="https://img.shields.io/badge/ModelScope-China%20Mirror-624AFF?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="License MPL-2.0 Zero-SA" src="https://img.shields.io/badge/License-MPL--2.0%20%C2%B7%20Zero--SA-15803D?style=flat-square" /></a>
   <img alt="Runtime Zero PyTorch" src="https://img.shields.io/badge/Runtime-Zero%20PyTorch-171717?style=flat-square" />
   <img alt="Languages zh en zh-en" src="https://img.shields.io/badge/Languages-zh%20%C2%B7%20en%20%C2%B7%20zh--en-0369A1?style=flat-square" />
   <img alt="CPU Load under 0.9 percent" src="https://img.shields.io/badge/CPU%20Load-%3C%200.9%25%201--Core-0F766E?style=flat-square" />
@@ -114,15 +115,19 @@ Everything needed for offline voice endpointing ships inside one self-contained 
 
 <h2 id="quick-start">60-Second Quick Start (Zero PyTorch)</h2>
 
-### 1. Build or Locate the Self-Contained Zero-SA Release Bundle
+### 1. Download the Pretrained Zero-SA Bundle (`17.26 MB`, 2 Seconds)
 
-Reproduce the `17.26 MB` offline bundle (Silero VAD + 2 ONNX turn models + Mel filterbank binary + locked `policy.json` + SHA-256 manifest + cross-language `test_vectors.json`) anytime:
+Pull the complete offline bundle (`silero-vad.onnx` + 2 ONNX turn models + Mel filterbank + locked `policy.json` + SHA-256 + `test_vectors.json`) from [HuggingFace](https://huggingface.co/icetomoyo/kvoice-turn-hybrid-v2-clean) or [ModelScope](https://modelscope.cn/models/icetomoyo/kvoice-turn-hybrid-v2-clean):
 
 ```bash
-cd experiments/turn-detection
-python package_hybrid_release.py --variant v2-clean
-# Output: experiments/turn-detection/models/release/kvoice-turn-hybrid-v2-clean/
+# Option A: HuggingFace (Global)
+hf download icetomoyo/kvoice-turn-hybrid-v2-clean --local-dir ./kvoice-turn-hybrid-v2-clean
+
+# Option B: ModelScope (China fast mirror)
+modelscope download --model icetomoyo/kvoice-turn-hybrid-v2-clean --local_dir ./kvoice-turn-hybrid-v2-clean
 ```
+
+*(Or reproduce locally from source via `cd experiments/turn-detection && python package_hybrid_release.py --variant v2-clean`.)*
 
 ### 2. Run Offline Inference (Python — `numpy` + `onnxruntime` Only)
 
@@ -130,7 +135,7 @@ python package_hybrid_release.py --variant v2-clean
 from kvoice_td.hybrid import KVoiceHybridTurnDetector
 
 detector = KVoiceHybridTurnDetector.from_bundle(
-    "experiments/turn-detection/models/release/kvoice-turn-hybrid-v2-clean",
+    "./kvoice-turn-hybrid-v2-clean",
     profile="balanced",   # or "snappy_assistant" for snappy 1-on-1 close-talk
     threads=1,
     verify_sha256=True,
@@ -169,8 +174,9 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 | **`kvoice-turn-hybrid-v2-clean` (`v0.2.1`)** | **Commercial Ready (100% Zero-SA)** | **100% ShareAlike-free &amp; NonCommercial-free** (`MIT + Apache-2.0 + CC-BY-4.0`) causally distilled bundle (`17.26 MB`, incl. `silero-vad.onnx`): **`81.6%` pair acc / `0.786` strict blind AUC** (`zh 0.749`), **`0.971` dialogue AUC (`zh 0.959` beating Smart Turn)**, `861 ms` balanced wait (`4.4×` early endpoint), **`632 ms` (`434 ms` median) / `4.13%` BR** close-talk `snappy`, `0/4` Mandarin self-corrections, and **CF gate PASS (`0.0%` pure silence)**. |
 | **Unified OpenAI Audio Gateway** | **Design &amp; Spec** | Architecture &amp; HTTP contract in [`docs/`](docs/README.md) for accessing local speech models, LAN services, and authorized cloud providers through a single OpenAI-compatible interface. |
 
-### Zero-SA Commercial Compliance &amp; Data Provenance
+### Open-Source License (`MPL-2.0`) &amp; Zero-SA Data Provenance
 
+- **Project License**: Licensed under the **Mozilla Public License 2.0 ([`LICENSE`](LICENSE))** — file-level copyleft: modifications to existing KVoice files must be shared under `MPL-2.0`, while embedding or calling KVoice and its `v2-clean` ONNX weights inside closed-source commercial applications is fully permitted with standard attribution ([`NOTICE`](NOTICE)).
 - **100% ShareAlike-Free (`zero_sharealike_verified: true`) &amp; NonCommercial-Free (`zero_noncommercial_verified: true`)**: Every weight and training sample in `kvoice-turn-hybrid-v2-clean` is built exclusively from permissive/attribution-only upstream assets — **closed-source commercial bundling requires standard attribution notices only**:
   - `snakers4/silero-vad` v5 — **MIT**
   - `openai/whisper-tiny` — **MIT**

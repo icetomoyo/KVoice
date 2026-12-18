@@ -9,8 +9,9 @@
 <br />
 
 <p>
-  <img alt="离线包 17.26 MB ONNX" src="https://img.shields.io/badge/%E7%A6%BB%E7%BA%BF%E5%8C%85-17.26%20MB%20ONNX-0062CC?style=flat-square" />
-  <img alt="协议 100% 零 SA 可商用" src="https://img.shields.io/badge/%E5%8D%8F%E8%AE%AE-100%25%20%E9%9B%B6%20SA%20%E5%8F%AF%E5%95%86%E7%94%A8-15803D?style=flat-square" />
+  <a href="https://huggingface.co/icetomoyo/kvoice-turn-hybrid-v2-clean"><img alt="HuggingFace 权重" src="https://img.shields.io/badge/HuggingFace-%E6%A8%A1%E5%9E%8B%E6%9D%83%E9%87%8D%20(17.26%20MB)-FFD21E?style=flat-square&logo=huggingface&logoColor=14161A" /></a>
+  <a href="https://modelscope.cn/models/icetomoyo/kvoice-turn-hybrid-v2-clean"><img alt="ModelScope 国内镜像" src="https://img.shields.io/badge/ModelScope-%E5%9B%BD%E5%86%85%E9%AB%98%E9%80%9F%E9%95%9C%E5%83%8F-624AFF?style=flat-square" /></a>
+  <a href="LICENSE"><img alt="协议 MPL-2.0 零 SA" src="https://img.shields.io/badge/%E5%8D%8F%E8%AE%AE-MPL--2.0%20%C2%B7%20%E9%9B%B6%20SA-15803D?style=flat-square" /></a>
   <img alt="运行时 零 PyTorch" src="https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6-%E9%9B%B6%20PyTorch-171717?style=flat-square" />
   <img alt="语言 中 英 混说" src="https://img.shields.io/badge/%E8%AF%AD%E8%A8%80-%E4%B8%AD%20%C2%B7%20%E8%8B%B1%20%C2%B7%20%E6%B7%B7%E8%AF%B4-0369A1?style=flat-square" />
   <img alt="CPU 占用 小于 0.9%" src="https://img.shields.io/badge/CPU%20%E5%8D%A0%E7%94%A8-%3C%200.9%25%20%E5%8D%95%E6%A0%B8-0F766E?style=flat-square" />
@@ -114,15 +115,19 @@
 
 <h2 id="quick-start">60 秒快速上手（零 PyTorch 离线推理）</h2>
 
-### 1. 一键产出 100% 零 SA 离线交付包
+### 1. 2 秒拉取预训练零 SA 离线权重包（`17.26 MB`，无需训练）
 
-本地随时可复现产出 `17.26 MB` 完整离线包（含 `silero-vad.onnx`、2 个轮次检测 ONNX 模型、梅尔滤波器矩阵、锁定策略 `policy.json`、SHA-256 校验清单与跨语言黄金测试向量 `test_vectors.json`）：
+直接从 [ModelScope（国内高速镜像）](https://modelscope.cn/models/icetomoyo/kvoice-turn-hybrid-v2-clean) 或 [HuggingFace（全球节点）](https://huggingface.co/icetomoyo/kvoice-turn-hybrid-v2-clean) 下载完整离线包（含 `silero-vad.onnx`、2 个轮次检测 ONNX 模型、梅尔滤波器、`policy.json`、SHA-256 与 `test_vectors.json`）：
 
 ```bash
-cd experiments/turn-detection
-python package_hybrid_release.py --variant v2-clean
-# 产出目录：experiments/turn-detection/models/release/kvoice-turn-hybrid-v2-clean/
+# 方式 A：ModelScope（国内推荐）
+modelscope download --model icetomoyo/kvoice-turn-hybrid-v2-clean --local_dir ./kvoice-turn-hybrid-v2-clean
+
+# 方式 B：HuggingFace（海外推荐）
+hf download icetomoyo/kvoice-turn-hybrid-v2-clean --local-dir ./kvoice-turn-hybrid-v2-clean
 ```
+
+*（如需本地从源码重新打包，运行 `cd experiments/turn-detection && python package_hybrid_release.py --variant v2-clean`。）*
 
 ### 2. Python 极简集成示例（仅需 `numpy` + `onnxruntime`）
 
@@ -130,7 +135,7 @@ python package_hybrid_release.py --variant v2-clean
 from kvoice_td.hybrid import KVoiceHybridTurnDetector
 
 detector = KVoiceHybridTurnDetector.from_bundle(
-    "experiments/turn-detection/models/release/kvoice-turn-hybrid-v2-clean",
+    "./kvoice-turn-hybrid-v2-clean",
     profile="balanced",   # 桌面默认推荐；单人近讲短指令可切 "snappy_assistant"
     threads=1,
     verify_sha256=True,
@@ -169,8 +174,9 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 | **`kvoice-turn-hybrid-v2-clean`（`v0.2.1`）** | **商用就绪（100% 零 SA）** | **100% 无 ShareAlike / 无 NonCommercial**（`MIT + Apache-2.0 + CC-BY-4.0`）因果蒸馏离线包（`17.26 MB`，内置 `silero-vad.onnx`）：463 对零样本严格盲测 **`81.6%` 配对率 / `0.786` AUC（中文 `0.749`）**、**外部人机对话 `0.971`（中文 `0.959` 反超 Smart Turn）**、`balanced` 平均等待 `861 ms`（提前收句 `4.4×` Smart Turn）、近讲 `snappy` **`632 ms`（中位 `434 ms`）/ 抢话仅 `4.13%`**、中文改口 **`0/4`**、行为反事实门禁全通过（纯静音 **`0.0%`**）。 |
 | **统一 OpenAI Audio 语音网关** | **设计与规范阶段** | 统一 HTTP 协议与本地/局域网/云端语音接入架构规范，见 [`docs/`](docs/README.md)。 |
 
-### 100% 零 SA 商用合规与数据溯源
+### 开源协议（`MPL-2.0`）与 100% 零 SA 数据溯源
 
+- **项目开源协议**：采用 **Mozilla Public License 2.0（[`LICENSE`](LICENSE)）** —— 文件级弱传染协议：修改 KVoice 现有源码文件需按 `MPL-2.0` 开源回馈；在闭源商业软件中直接集成/调用 KVoice 代码与 `v2-clean` 权重完全合法，仅需保留 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE) 署名。
 - **零 ShareAlike（`zero_sharealike_verified: true`）且零 NonCommercial（`zero_noncommercial_verified: true`）**：`kvoice-turn-hybrid-v2-clean` 全部基座与训练语料均来自宽松/仅需署名协议，**闭源商业软件随包分发仅需在 `NOTICE` / `THIRD_PARTY_NOTICES` 中做常规署名**：
   - `snakers4/silero-vad` v5 —— **MIT**
   - `openai/whisper-tiny` —— **MIT**

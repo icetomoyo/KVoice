@@ -1,0 +1,46 @@
+KVoice
+Copyright (c) 2026 Wei Zhang (张伟), also known as icetomoyo (KodaX-AI)
+<icetomoyo@gmail.com> <icetomoyo@163.com>
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+========================================================================
+Third-Party Notices & Zero-SA Model Provenance (`kvoice-turn-hybrid-v2-clean`)
+========================================================================
+
+The commercial-clean offline turn-detection bundle `kvoice-turn-hybrid-v2-clean`
+(`v0.2.1`) is 100% ShareAlike-free (zero CC-BY-SA) and NonCommercial-free
+(zero CC-BY-NC). It incorporates or was trained exclusively on the following
+permissive and attribution-only upstream assets:
+
+1. Silero VAD v5 (`silero-vad.onnx`)
+   - Upstream: https://github.com/snakers4/silero-vad
+   - License: MIT License
+
+2. OpenAI Whisper Tiny (`openai/whisper-tiny`, Route A encoder initialization & Mel filterbank)
+   - Upstream: https://huggingface.co/openai/whisper-tiny
+   - License: MIT License
+
+3. AISHELL-4 (`AISHELL/AISHELL-4`, 70 Mandarin training meetings)
+   - Upstream: https://www.openslr.org/111/
+   - License: Apache License, Version 2.0
+
+4. Smart Turn v3.2 Training Data & Reference (`pipecat-ai/smart-turn`, `smart-turn-data-v3.2-train`)
+   - Upstream: https://github.com/pipecat-ai/smart-turn
+   - Code License: BSD-2-Clause License
+   - Dataset License: Creative Commons Attribution 4.0 International (CC-BY-4.0)
+
+5. AMI Meeting Corpus (`edinburghcstr/ami`, 28 IHM English training shards)
+   - Upstream: https://groups.inf.ed.ac.uk/ami/corpus/
+   - License: Creative Commons Attribution 4.0 International (CC-BY-4.0)
+
+6. CueLight Nano (open-source streaming baseline reference only)
+   - Upstream: https://github.com/sshah03/CueLight
+   - License: Apache License, Version 2.0
+
+Note: `CAiRE/ASCEND` (CC-BY-SA-4.0) is strictly excluded from all training of
+`kvoice-turn-hybrid-v2-clean` (0 training clips) and was used solely as an
+untouched offline zero-shot evaluation benchmark. No private user voice
+recordings were collected or used.
