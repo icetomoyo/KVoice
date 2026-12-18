@@ -108,13 +108,14 @@ def stable_hash_split(key: str, dev_frac: float = 0.15) -> str:
     return "dev" if h < dev_frac else "train"
 
 
-def parse_ascend_utterances(cfg: dict[str, Any], train_shards: int = 2) -> list[RawUtterance]:
+def parse_ascend_utterances(cfg: dict[str, Any], train_shards: int = 2, train_only: bool = False) -> list[RawUtterance]:
     spec = cfg["datasets"]["ascend"]
     split_files = {
         "train": [f"main/train-{i:05d}-of-00003.parquet" for i in range(train_shards)],
-        "dev": ["main/validation-00000-of-00001.parquet"],
-        "eval": ["main/test-00000-of-00001.parquet"],
     }
+    if not train_only:
+        split_files["dev"] = ["main/validation-00000-of-00001.parquet"]
+        split_files["eval"] = ["main/test-00000-of-00001.parquet"]
     out: list[RawUtterance] = []
     n_kept = 0
     for role, files in split_files.items():
@@ -171,28 +172,28 @@ def parse_ami_utterances(
     cfg: dict[str, Any],
     max_per_split: int = 800,
     multi_shard: bool = False,
+    ami_train_shards: int | None = None,
+    train_only: bool = False,
 ) -> list[RawUtterance]:
-    """Parse AMI IHM with FULL-SHARD metadata adjacency (Phase 2.1 Spec #1 + Phase 2.3 multi-meeting coverage!).
-
-    When `multi_shard=True` (Phase 2.3):
-    - Loads ALL 5 validation shards (`dev`, 0 truncated meetings!) and ALL 4 test shards (`eval`, 0 truncated meetings!)
-      plus train shards `0..2`, ensuring >= 14 independent DEV meetings and >= 12 independent EVAL meetings.
-    - Samples chronologically PER MEETING (`max_per_meeting`) so every meeting contributes contiguous speaker runs,
-      while preserving 100% of raw metadata rows across all loaded shards for exact adjacency!
-    """
+    """Parse AMI IHM with FULL-SHARD metadata adjacency (Phase 2.1 Spec #1 + Phase 2.3/3.0 multi-meeting coverage!)."""
     spec = cfg["datasets"]["ami"]
-    if multi_shard:
+    if multi_shard or ami_train_shards is not None:
+        n_tr = ami_train_shards if ami_train_shards is not None else 3
+        tr_cap = max(1800, n_tr * 360)
+        tr_per_m = 160 if n_tr >= 6 else 120
         split_shards = {
-            "train": ([f"ihm/train-{i:05d}-of-00042.parquet" for i in range(3)], True, 1800, 120),
-            "dev":   ([f"ihm/validation-{i:05d}-of-00005.parquet" for i in range(5)], False, 1200, 80),
-            "eval":  ([f"ihm/test-{i:05d}-of-00004.parquet" for i in range(4)], False, 1200, 80),
+            "train": ([f"ihm/train-{i:05d}-of-00042.parquet" for i in range(n_tr)], True, tr_cap, tr_per_m),
         }
+        if not train_only:
+            split_shards["dev"] = ([f"ihm/validation-{i:05d}-of-00005.parquet" for i in range(5)], False, 1200, 80)
+            split_shards["eval"] = ([f"ihm/test-{i:05d}-of-00004.parquet" for i in range(4)], False, 1200, 80)
     else:
         split_shards = {
             "train": (["ihm/train-00000-of-00042.parquet"], True, max_per_split, max_per_split),
-            "dev":   (["ihm/validation-00000-of-00005.parquet"], True, max_per_split, max_per_split),
-            "eval":  (["ihm/test-00000-of-00004.parquet"], True, max_per_split, max_per_split),
         }
+        if not train_only:
+            split_shards["dev"] = (["ihm/validation-00000-of-00005.parquet"], True, max_per_split, max_per_split)
+            split_shards["eval"] = (["ihm/test-00000-of-00004.parquet"], True, max_per_split, max_per_split)
 
     out: list[RawUtterance] = []
     n_kept = 0
@@ -307,6 +308,7 @@ def parse_aishell4_utterances(
     train_meetings: int | None = None,
     dev_meetings: int | None = None,
     eval_meetings: int | None = None,
+    train_only: bool = False,
 ) -> list[RawUtterance]:
     """Parse real multi-speaker Mandarin meetings from AISHELL/AISHELL-4 (Apache-2.0).
 
@@ -328,7 +330,8 @@ def parse_aishell4_utterances(
     n_overlap_drop = 0
     n_xtalk_after = 0
 
-    for role in ("train", "dev", "eval"):
+    roles_to_load = ("train",) if train_only else ("train", "dev", "eval")
+    for role in roles_to_load:
         m_list = list(meetings_cfg.get(role, []))
         if caps[role] is not None:
             m_list = m_list[: caps[role]]
@@ -445,6 +448,8 @@ def extract_smart_turn_clips(
         rows: list[dict[str, Any]] = []
         scanned = 0
         for ex in iter_hf_parquet(repo, rev, files):
+            if all(picked[(lg, lb)] >= half for lg in ("zh", "en") for lb in (0, 1)):
+                break
             scanned += 1
             lang = normalize_lang(ex.get("language"))
             lbl = 1 if ex.get("endpoint_bool") else 0
@@ -489,7 +494,7 @@ def extract_smart_turn_clips(
     st_tr = cfg["datasets"]["smart_turn_train"]
     st_te = cfg["datasets"]["smart_turn_test"]
     tr_rows = process_split(st_tr["repo"], st_tr["revision"], st_tr["license"], "smart_turn_train", [f"data/train-{i:05d}-of-00083.parquet" for i in range(train_shards)], train_per_lang, False)
-    te_rows = process_split(st_te["repo"], st_te["revision"], st_te["license"], "smart_turn_test", ["data/train-00000-of-00010.parquet"], test_per_lang, True)
+    te_rows = process_split(st_te["repo"], st_te["revision"], st_te["license"], "smart_turn_test", ["data/train-00000-of-00010.parquet"], test_per_lang, True) if test_per_lang > 0 else []
     return audit, tr_rows, te_rows
 
 
@@ -503,6 +508,8 @@ def main() -> None:
     parser.add_argument("--ascend-train-shards", type=int, default=2)
     parser.add_argument("--ami-max-per-split", type=int, default=800)
     parser.add_argument("--ami-multi-shard", action="store_true", help="Load ALL AMI validation(5) + test(4) shards + 3 train shards for >=12 independent meetings per split")
+    parser.add_argument("--ami-train-shards", type=int, default=None, help="Explicit number of AMI train shards (e.g. 10 for Phase 3.0)")
+    parser.add_argument("--freeze-eval-from", type=str, default=None, help="Copy DEV/EVAL/STRICT_HARD verbatim from an existing data subdir (e.g. phase2_3) and build ONLY expanded TRAIN!")
     parser.add_argument("--aishell4-train-meetings", type=int, default=3)
     parser.add_argument("--aishell4-dev-meetings", type=int, default=2)
     parser.add_argument("--aishell4-eval-meetings", type=int, default=4)
@@ -521,17 +528,27 @@ def main() -> None:
     audio_dir = out_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
 
+    freeze_dir = (DATA_DIR / args.freeze_eval_from) if args.freeze_eval_from else None
+    train_only = freeze_dir is not None
+
     st_audit, st_rows, st_ext_test = extract_smart_turn_clips(
-        cfg, audio_dir, args.smart_turn_shards, args.smart_turn_train_per_lang, args.smart_turn_test_per_lang
+        cfg, audio_dir, args.smart_turn_shards, args.smart_turn_train_per_lang, 0 if train_only else args.smart_turn_test_per_lang
     )
     raw_utts = (
-        parse_ascend_utterances(cfg, train_shards=args.ascend_train_shards)
-        + parse_ami_utterances(cfg, max_per_split=args.ami_max_per_split, multi_shard=args.ami_multi_shard)
+        parse_ascend_utterances(cfg, train_shards=args.ascend_train_shards, train_only=train_only)
+        + parse_ami_utterances(
+            cfg,
+            max_per_split=args.ami_max_per_split,
+            multi_shard=args.ami_multi_shard,
+            ami_train_shards=args.ami_train_shards,
+            train_only=train_only,
+        )
         + parse_aishell4_utterances(
             cfg,
             train_meetings=args.aishell4_train_meetings,
             dev_meetings=args.aishell4_dev_meetings,
             eval_meetings=args.aishell4_eval_meetings,
+            train_only=train_only,
         )
     )
 
@@ -539,6 +556,94 @@ def main() -> None:
     tl = build_unified_timelines(raw_utts, vad, audio_dir, seed=seed, max_stream_s=20.0)
     real_pauses = tl["pauses"]
     real_clips = tl["clips"]
+
+    if freeze_dir is not None:
+        # Phase 3.0 FROZEN-RULER mode: copy DEV/EVAL/STRICT_HARD/EXT verbatim from `freeze_dir`
+        # and filter ANY collision strictly out of TRAIN so frozen DEV/EVAL remain bit-for-bit identical!
+        import shutil
+        from kvoice_td.common import read_jsonl, sha256_file
+
+        frozen_files = [
+            "dev_clips.jsonl", "eval_clips.jsonl", "ext_smart_turn_test.jsonl",
+            "dev_real_pauses.jsonl", "eval_real_pauses.jsonl",
+            "eval_hard_strict_same_speaker.jsonl", "eval_hard_matched_pauses.jsonl",
+            "sessions_dev.jsonl", "sessions_eval.jsonl",
+        ]
+        frozen_hashes = {}
+        for fn in frozen_files:
+            src_f = freeze_dir / fn
+            dst_f = out_dir / fn
+            shutil.copy2(src_f, dst_f)
+            frozen_hashes[fn] = sha256_file(dst_f)
+
+        dev_real_pauses = read_jsonl(out_dir / "dev_real_pauses.jsonl")
+        eval_real_pauses = read_jsonl(out_dir / "eval_real_pauses.jsonl")
+        eval_hard_strict = read_jsonl(out_dir / "eval_hard_strict_same_speaker.jsonl")
+        dv_c = read_jsonl(out_dir / "dev_clips.jsonl")
+        ev_c = read_jsonl(out_dir / "eval_clips.jsonl")
+
+        # Collect all forbidden speaker/session/script keys from frozen DEV + EVAL + STRICT_HARD
+        frozen_all_real = dev_real_pauses + eval_real_pauses + eval_hard_strict
+        frozen_all_clips = dv_c + ev_c + frozen_all_real
+        forb_spks = {r["raw_speaker_id"] for r in frozen_all_clips if r.get("raw_speaker_id")}
+        forb_sess = {r["raw_session_id"] for r in frozen_all_clips if r.get("raw_session_id")}
+        forb_sf_real = {r["script_family"] for r in frozen_all_real if r.get("script_family")}
+        forb_sf_clips = {r["script_family"] for r in frozen_all_clips if r.get("script_family")}
+
+        def _clean_train(rows: list[dict[str, Any]], forb_sf: set[str]) -> tuple[list[dict[str, Any]], int]:
+            kept = [
+                r for r in rows
+                if r.get("split") == "train"
+                and (not r.get("raw_speaker_id") or r["raw_speaker_id"] not in forb_spks)
+                and (not r.get("raw_session_id") or r["raw_session_id"] not in forb_sess)
+                and (not r.get("script_family") or r["script_family"] not in forb_sf)
+            ]
+            return kept, len(rows) - len(kept)
+
+        tr_p, rem_tr_p = _clean_train([r for r in real_pauses if r["split"] == "train"], forb_sf_real)
+        tr_c, rem_tr_c = _clean_train([r for r in (st_rows + real_clips) if r["split"] == "train"], forb_sf_clips)
+        valid_tr_sids = {r["sample_id"] for r in tr_p}
+        sess_train = [
+            {**s, "pauses": [p for p in s["pauses"] if p["sample_id"] in valid_tr_sids]}
+            for s in tl["sessions_by_split"].get("train", [])
+            if s.get("raw_speaker_id") not in forb_spks and s.get("raw_session_id") not in forb_sess
+        ]
+        sess_train = [s for s in sess_train if s["pauses"]]
+
+        iso_real = verify_three_axis_isolation(tr_p, dev_real_pauses, eval_real_pauses, strict_all_three=True)
+        iso_strict_hard = verify_three_axis_isolation(tr_p, dev_real_pauses, eval_hard_strict, strict_all_three=True)
+        iso_clips = verify_three_axis_isolation(tr_c, dv_c, ev_c, strict_all_three=True)
+        print(
+            f"[prepare] FROZEN-RULER ({args.freeze_eval_from}) STRICT 3-axis isolation PASSED: "
+            f"train_pauses={len(tr_p)} (dropped={rem_tr_p}), train_clips={len(tr_c)} (dropped={rem_tr_c}), "
+            f"train_sessions={len(sess_train)}",
+            flush=True,
+        )
+        write_jsonl(out_dir / "train_clips.jsonl", tr_c)
+        write_jsonl(out_dir / "train_real_pauses.jsonl", tr_p)
+        write_jsonl(out_dir / "sessions_train.jsonl", sess_train)
+
+        manifest = {
+            "out_subdir": args.out_subdir,
+            "frozen_eval_from": args.freeze_eval_from,
+            "frozen_eval_sha256": frozen_hashes,
+            "env": collect_env_metadata(),
+            "seed": seed,
+            "isolation_real_pauses": iso_real,
+            "isolation_strict_hard_eval": iso_strict_hard,
+            "isolation_all_clips": iso_clips,
+            "train_collisions_dropped": {"real_pauses": rem_tr_p, "all_clips": rem_tr_c},
+            "stream_invariants": tl["stream_stats"],
+            "intent_audit_counts": tl["audit_counts"],
+            "smart_turn_audit": st_audit,
+            "train_clips_count": len(tr_c),
+            "train_real_pauses_count": len(tr_p),
+            "train_sessions_count": len(sess_train),
+            "dev_clips_count": len(dv_c),
+        }
+        write_json(ARTIFACTS_DIR / f"data_audit_manifest_{args.out_subdir}.json", manifest)
+        print(f"[prepare] Complete! Manifest written to {ARTIFACTS_DIR / f'data_audit_manifest_{args.out_subdir}.json'}", flush=True)
+        return
 
     # Split real pauses & remove any cross-split script_family overlap so ALL 3 axes strictly pass!
     tr_p, dv_p, ev_p, sf_removed_real = remove_cross_split_script_overlaps(

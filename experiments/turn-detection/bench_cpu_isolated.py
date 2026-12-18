@@ -75,20 +75,40 @@ elif mode == "b0":
     cpu_60s = sum(proc.cpu_times()[:2]) - t_cpu0
     extra = {"cpu_s_per_audio_min_50hz": round(cpu_60s, 4), "backlog_ratio_p95": round(float(np.percentile(lats, 95)) / 20.0, 4)}
 else:
+    h_dim = 256
+    for inp in sess.get_inputs():
+        if inp.name == "h0" and len(inp.shape) == 2 and isinstance(inp.shape[1], int):
+            h_dim = int(inp.shape[1])
     x = np.random.randn(1, 320).astype(np.float32)
     fe = np.zeros((1, 240), dtype=np.float32)
-    h0 = np.zeros((1, 256), dtype=np.float32)
-    h1 = np.zeros((1, 256), dtype=np.float32)
+    h0 = np.zeros((1, h_dim), dtype=np.float32)
+    h1 = np.zeros((1, h_dim), dtype=np.float32)
     for _ in range(20):
         _, fe, h0, h1 = sess.run(None, {"audio_chunk": x, "fe_state": fe, "h0": h0, "h1": h1})
+    rss_start_30m = proc.memory_info().rss / (1024**2)
     lats = []
     t_cpu0 = sum(proc.cpu_times()[:2])
-    for _ in range(3000):
+    n_steps_bench = int(sys.argv[3]) if len(sys.argv) > 3 else 3000
+    all_finite = True
+    for i in range(n_steps_bench):
         t = time.perf_counter()
-        _, fe, h0, h1 = sess.run(None, {"audio_chunk": x, "fe_state": fe, "h0": h0, "h1": h1})
+        p_out, fe, h0, h1 = sess.run(None, {"audio_chunk": x, "fe_state": fe, "h0": h0, "h1": h1})
         lats.append((time.perf_counter() - t) * 1000.0)
-    cpu_60s = sum(proc.cpu_times()[:2]) - t_cpu0
-    extra = {"cpu_s_per_audio_min_50hz": round(cpu_60s, 4), "backlog_ratio_p95": round(float(np.percentile(lats, 95)) / 20.0, 4)}
+        if (i % 500 == 0) and not np.isfinite(p_out).all():
+            all_finite = False
+    cpu_run = sum(proc.cpu_times()[:2]) - t_cpu0
+    audio_min = (n_steps_bench * 0.020) / 60.0
+    rss_end_30m = proc.memory_info().rss / (1024**2)
+    extra = {
+        "hidden_dim": h_dim,
+        "steps_run": n_steps_bench,
+        "audio_minutes_simulated": round(audio_min, 2),
+        "cpu_s_per_audio_min_50hz": round(cpu_run / max(audio_min, 1e-6), 4),
+        "backlog_ratio_p95": round(float(np.percentile(lats, 95)) / 20.0, 4),
+        "lat_p99_ms": round(float(np.percentile(lats, 99)), 4),
+        "rss_drift_mb": round(rss_end_30m - rss_start_30m, 2),
+        "all_outputs_finite": all_finite,
+    }
 
 rss_peak = proc.memory_info().rss / (1024**2)
 res = {
@@ -108,11 +128,12 @@ PACED_50HZ_WORKER = """
 import json, os, sys, threading, time, numpy as np, psutil, soundfile as sf, onnxruntime as ort
 
 b_onnx_path, wav_path, with_asr_load, sv_model_dir = sys.argv[1], sys.argv[2], sys.argv[3] == "1", sys.argv[4]
+paced_s = float(sys.argv[5]) if len(sys.argv) > 5 else 10.0
+n_paced_steps = int(round(paced_s * 50.0))
 wav, sr = sf.read(wav_path, dtype="float32")
 if wav.ndim > 1:
     wav = wav.mean(axis=-1)
-# Tile real audio to 10.0 seconds = 500 real 20 ms chunks
-target_len = 500 * 320
+target_len = n_paced_steps * 320
 if len(wav) < target_len:
     wav = np.tile(wav, (target_len // len(wav)) + 1)[:target_len]
 else:
@@ -124,9 +145,13 @@ so.inter_op_num_threads = 1
 so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
 sess = ort.InferenceSession(b_onnx_path, sess_options=so, providers=["CPUExecutionProvider"])
 
+h_dim = 256
+for inp in sess.get_inputs():
+    if inp.name == "h0" and len(inp.shape) == 2 and isinstance(inp.shape[1], int):
+        h_dim = int(inp.shape[1])
 fe = np.zeros((1, 240), dtype=np.float32)
-h0 = np.zeros((1, 256), dtype=np.float32)
-h1 = np.zeros((1, 256), dtype=np.float32)
+h0 = np.zeros((1, h_dim), dtype=np.float32)
+h1 = np.zeros((1, h_dim), dtype=np.float32)
 # Warmup
 for i in range(10):
     _, fe, h0, h1 = sess.run(None, {"audio_chunk": wav[i*320:(i+1)*320].reshape(1, 320), "fe_state": fe, "h0": h0, "h1": h1})
@@ -173,9 +198,10 @@ cpu0 = sum(proc.cpu_times()[:2])
 step_lats = []
 schedule_lags = []
 missed_20ms = 0
+missed_due_20ms = 0
 t_origin = time.perf_counter()
 
-for i in range(500):
+for i in range(n_paced_steps):
     due = t_origin + i * 0.020
     now = time.perf_counter()
     if due > now:
@@ -190,6 +216,8 @@ for i in range(500):
     schedule_lags.append(lag_ms)
     if step_ms >= 20.0:
         missed_20ms += 1
+    if lag_ms >= 20.0:
+        missed_due_20ms += 1
 
 stop_evt.set()
 if asr_thread is not None:
@@ -198,15 +226,18 @@ wall_s = time.perf_counter() - t_origin
 cpu_s = sum(proc.cpu_times()[:2]) - cpu0
 
 print(json.dumps({
-    "steps": 500,
-    "audio_duration_s": 10.0,
+    "hidden_dim": h_dim,
+    "steps": n_paced_steps,
+    "audio_duration_s": paced_s,
     "wall_s": round(wall_s, 3),
     "process_cpu_s": round(cpu_s, 3),
     "step_lat_p50_ms": round(float(np.percentile(step_lats, 50)), 4),
     "step_lat_p95_ms": round(float(np.percentile(step_lats, 95)), 4),
+    "step_lat_p99_ms": round(float(np.percentile(step_lats, 99)), 4),
     "step_lat_max_ms": round(float(np.max(step_lats)), 4),
     "e2e_due_lag_p95_ms": round(float(np.percentile(schedule_lags, 95)), 3),
-    "steps_exceeding_20ms": missed_20ms,
+    "steps_compute_exceeding_20ms": missed_20ms,
+    "steps_due_lag_exceeding_20ms": missed_due_20ms,
     "concurrent_asr": asr_info,
     "rss_mb": round(proc.memory_info().rss / (1024**2), 1),
 }))
@@ -217,6 +248,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Isolated ONNX CPU/RSS + 50Hz paced + concurrent ASR benchmark")
     parser.add_argument("--data-subdir", type=str, default="phase1_5")
     parser.add_argument("--out-name", type=str, default="standalone_cpu_rss_bench_phase1_5.json")
+    parser.add_argument("--route-b-onnx", type=str, default=None, help="Explicit Route B FP32 ONNX path for 30-min RSS + 50Hz paced benchmark")
+    parser.add_argument("--paced-seconds", type=float, default=60.0, help="Real-time 50Hz wall-clock pacing duration (s)")
+    parser.add_argument("--sim-steps", type=int, default=90000, help="Continuous unpaced steps for RSS drift check (90000 = 30 min audio)")
     args = parser.parse_args()
 
     ensure_dirs()
@@ -244,21 +278,24 @@ def main() -> None:
         out["standalone_throughput_and_rss"][name] = json.loads(p.stdout.strip())
         print(f"[bench:isolated] {name}: {out['standalone_throughput_and_rss'][name]}", flush=True)
 
-    # Sustained 50 Hz paced real-audio streaming + concurrent ASR contention test on B1 INT8
-    b1_int8 = exp_dir / b1_ver / f"{b1_ver}-step-int8.onnx"
+    # Sustained 30-min simulated RSS + 50 Hz real-time paced streaming + concurrent ASR contention test
+    b1_target = Path(args.route_b_onnx) if args.route_b_onnx else (exp_dir / b1_ver / f"{b1_ver}-step-fp32.onnx")
+    if b1_target.exists():
+        p30 = subprocess.run([sys.executable, "-c", WORKER_CODE, "b", str(b1_target), str(args.sim_steps)], capture_output=True, text=True, env=env, check=True)
+        out["standalone_throughput_and_rss"]["b1_30min_sustained_stream"] = json.loads(p30.stdout.strip())
+        print(f"[bench:30min_stream] {out['standalone_throughput_and_rss']['b1_30min_sustained_stream']}", flush=True)
     sample_wav = CACHE_DIR / "replay_bundle" / "cmd14.wav"
-    if b1_int8.exists() and sample_wav.exists():
-        # Check if SenseVoice-Small exists in KBot/replay cache, else use 4-thread Whisper-Tiny ORT encoder contention
+    if b1_target.exists() and sample_wav.exists():
         sv_dir = CACHE_DIR / "replay_bundle" / "sv"
         asr_arg = str(sv_dir) if (sv_dir / "model.int8.onnx").exists() else str(MODELS_DIR / "baselines/smart-turn-v3.2-cpu.onnx")
-        for label, flag in [("b1_int8_paced_50hz_solo", "0"), ("b1_int8_paced_50hz_with_concurrent_asr", "1")]:
+        for label, flag in [("b1_fp32_paced_50hz_solo", "0"), ("b1_fp32_paced_50hz_with_concurrent_asr", "1")]:
             p = subprocess.run(
-                [sys.executable, "-c", PACED_50HZ_WORKER, str(b1_int8), str(sample_wav), flag, asr_arg],
+                [sys.executable, "-c", PACED_50HZ_WORKER, str(b1_target), str(sample_wav), flag, asr_arg, str(args.paced_seconds)],
                 capture_output=True,
                 text=True,
                 env=env,
                 check=True,
-                timeout=60,
+                timeout=int(args.paced_seconds) + 60,
             )
             out["paced_50hz_realtime"][label] = json.loads(p.stdout.strip())
             print(f"[bench:50hz] {label}: {out['paced_50hz_realtime'][label]}", flush=True)

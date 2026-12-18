@@ -99,6 +99,71 @@ def _replace_clip_tail_symmetrically(
     return np.clip(out, -1.0, 1.0)
 
 
+def build_real_pause_matched_rows(
+    real_pause_rows: list[dict[str, Any]],
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Phase 3.0 zero-duration-shortcut real-pause prefix builder for Route A!
+
+    Instead of artificially extending clips with synthetic noise, cuts REAL `200-750ms` pause prefixes
+    directly from continuous stream WAVs in `train_real_pauses.jsonl`:
+    1. For every `mid_turn` negative pause, samples a real feasible cut delay `d_neg` from `[200, 350, 550, 750]` ms
+       (plus jitter, strictly <= `pause_duration_ms - 30ms`).
+    2. Records the EXACT empirical distribution of `d_neg` per source, and draws EVERY `turn_end` positive
+       cut delay `d_pos` from that EXACT SAME empirical distribution!
+    Result: `pos` and `neg` see identical trailing pause lengths across `200-750ms` (0 duration shortcut!)
+    using 100% genuine microphone breath/room-tone audio!
+    """
+    rng = np.random.default_rng(seed + 3030)
+    probe_grid = (200.0, 350.0, 550.0, 750.0)
+    neg_delays_by_src: dict[str, list[float]] = {}
+    neg_all_delays: list[float] = []
+    out: list[dict[str, Any]] = []
+
+    # Pass 1: negative mid-turn pauses
+    for r in real_pause_rows:
+        if r["is_turn_end"]:
+            continue
+        p_dur = float(r["pause_duration_ms"])
+        feas = [p for p in probe_grid if p <= p_dur - 30.0]
+        if not feas:
+            cut_ms = max(160.0, p_dur - 30.0)
+        else:
+            # Slightly prefer longer feasible probes so 550/750ms are well-represented!
+            w = np.asarray([1.0 + 0.5 * i for i in range(len(feas))], dtype=np.float64)
+            w /= w.sum()
+            base = float(rng.choice(feas, p=w))
+            cut_ms = min(p_dur - 25.0, max(180.0, base + float(rng.uniform(-25.0, 25.0))))
+        src = str(r.get("source", "unk"))
+        neg_delays_by_src.setdefault(src, []).append(cut_ms)
+        neg_all_delays.append(cut_ms)
+        sp_end = float(r["speech_end_ms"])
+        out.append({
+            **r,
+            "stream_cut_end_ms": sp_end + cut_ms,
+            "matched_cut_delay_ms": round(cut_ms, 1),
+        })
+
+    # Pass 2: positive turn-end pauses sampled from EXACT empirical negative distribution!
+    if not neg_all_delays:
+        neg_all_delays = [250.0, 350.0, 550.0]
+    for r in real_pause_rows:
+        if not r["is_turn_end"]:
+            continue
+        src = str(r.get("source", "unk"))
+        pool = neg_delays_by_src.get(src) or neg_all_delays
+        cut_ms = float(pool[int(rng.integers(0, len(pool)))])
+        p_dur = float(r["pause_duration_ms"])
+        cut_ms = min(cut_ms, max(200.0, p_dur - 25.0))
+        sp_end = float(r["speech_end_ms"])
+        out.append({
+            **r,
+            "stream_cut_end_ms": sp_end + cut_ms,
+            "matched_cut_delay_ms": round(cut_ms, 1),
+        })
+    return out
+
+
 class RouteAClipDataset(Dataset):
     """Caches 80x800 Whisper features in RAM for fast multi-epoch RTX 5080 training.
 
@@ -116,6 +181,8 @@ class RouteAClipDataset(Dataset):
         fe: RouteAFeatureExtractor,
         n_pure_silence: int = 0,
         sym_tail_noise_aug: bool = False,
+        probe_matched_tail_ext: bool = True,
+        aug_prob: float = 0.60,
         source_balance_weights: bool = False,
         is_train: bool = False,
         seed: int = 42,
@@ -127,6 +194,8 @@ class RouteAClipDataset(Dataset):
         self._cache_zero: dict[int, np.ndarray] = {}
         self.n_pure_silence = n_pure_silence
         self.sym_tail_noise_aug = sym_tail_noise_aug and is_train
+        self.probe_matched_tail_ext = probe_matched_tail_ext
+        self.aug_prob = float(np.clip(aug_prob, 0.0, 1.0))
         self.is_train = is_train
         self._rng = np.random.default_rng(seed + 1337)
 
@@ -200,18 +269,27 @@ class RouteAClipDataset(Dataset):
             wav, sr = sf.read(r["audio_path"], dtype="float32")
             if wav.ndim > 1:
                 wav = wav.mean(axis=-1)
+            # If this row is a continuous-stream real-pause prefix, cut causal 8s window ending at `stream_cut_end_ms`!
+            if "stream_cut_end_ms" in r and r["stream_cut_end_ms"] is not None:
+                en_s = min(len(wav), int(round(float(r["stream_cut_end_ms"]) * SR / 1000.0)))
+                st_s = max(0, en_s - int(8.0 * SR))
+                wav = wav[st_s:en_s]
             self._cache[idx] = self.fe(wav)
             if self.sym_tail_noise_aug:
-                # 3-view dynamic caching (clean + Gaussian/pink probe-matched 200-850ms + zero probe-matched 200-850ms)
+                # 3-view dynamic caching (clean + Gaussian/pink + zero)
                 noise_mode = "gaussian" if (idx % 3 != 0) else "pink"
-                self._cache_aug[idx] = self.fe(_replace_clip_tail_symmetrically(wav, self._rng, mode=noise_mode, probe_matched=True))
-                self._cache_zero[idx] = self.fe(_replace_clip_tail_symmetrically(wav, self._rng, mode="zero", probe_matched=True))
+                self._cache_aug[idx] = self.fe(
+                    _replace_clip_tail_symmetrically(wav, self._rng, mode=noise_mode, probe_matched=self.probe_matched_tail_ext)
+                )
+                self._cache_zero[idx] = self.fe(
+                    _replace_clip_tail_symmetrically(wav, self._rng, mode="zero", probe_matched=self.probe_matched_tail_ext)
+                )
         r = self.rows[idx]
         if self.sym_tail_noise_aug and idx in self._cache_aug:
             u = float(self._rng.random())
-            if u < 0.40:
+            if u < (1.0 - self.aug_prob):
                 feat = self._cache[idx]
-            elif u < 0.80:
+            elif u < (1.0 - self.aug_prob / 3.0):
                 feat = self._cache_aug[idx]
             else:
                 feat = self._cache_zero[idx]
@@ -420,6 +498,9 @@ def main() -> None:
     parser.add_argument("--max-train", type=int, default=None)
     parser.add_argument("--mix-pure-silence", type=int, default=0, help="Number of pure-silence/room-noise negative clips (is_turn_end=False)")
     parser.add_argument("--sym-tail-noise-aug", action="store_true", help="Symmetric Gaussian+zero tail augmentation on BOTH pos & neg clips")
+    parser.add_argument("--no-synthetic-tail-ext", action="store_true", help="Replace existing tail ONLY (no 0-550ms synthetic tail extension)")
+    parser.add_argument("--aug-prob", type=float, default=0.60, help="Probability of sampling noise-augmented view per epoch (e.g. 0.30 for light aug)")
+    parser.add_argument("--real-pause-matched-prefixes", action="store_true", help="Replace real-corpus short clips with duration-matched 200-750ms real stream prefixes")
     parser.add_argument("--source-balance-weights", action="store_true", help="Cap-balanced per-(source,lang) class weighting")
     parser.add_argument("--run-name", type=str, default="route_a_phase2_2")
     args = parser.parse_args()
@@ -439,6 +520,20 @@ def main() -> None:
     p1_dir = DATA_DIR / args.data_subdir
     train_rows = read_jsonl(p1_dir / "train_clips.jsonl")
     dev_rows = read_jsonl(p1_dir / "dev_clips.jsonl")
+    if args.real_pause_matched_prefixes:
+        # Replace conversational clips (ASCEND/AISHELL-4/AMI) with real 200-750ms duration-matched stream prefixes
+        # while retaining smart-turn-train clips!
+        st_only = [r for r in train_rows if r.get("source") == "pipecat-ai/smart-turn-data-v3.2-train"]
+        rp_rows = read_jsonl(p1_dir / "train_real_pauses.jsonl")
+        matched_rp = build_real_pause_matched_rows(rp_rows, seed=seed)
+        pos_d = [r["matched_cut_delay_ms"] for r in matched_rp if r["is_turn_end"]]
+        neg_d = [r["matched_cut_delay_ms"] for r in matched_rp if not r["is_turn_end"]]
+        print(
+            f"[train_a] Real-pause matched prefixes: st_clips={len(st_only)}, matched_real={len(matched_rp)} "
+            f"(pos_delay_mean={np.mean(pos_d):.1f}ms vs neg_delay_mean={np.mean(neg_d):.1f}ms)",
+            flush=True,
+        )
+        train_rows = st_only + matched_rp
     if args.max_train:
         train_rows = train_rows[: args.max_train]
     print(f"[train_a] Data={args.data_subdir} | train_clips={len(train_rows)} (+{args.mix_pure_silence} pure_sil), dev_clips={len(dev_rows)}", flush=True)
@@ -447,6 +542,8 @@ def main() -> None:
     train_ds = RouteAClipDataset(
         train_rows, fe, n_pure_silence=args.mix_pure_silence,
         sym_tail_noise_aug=args.sym_tail_noise_aug,
+        probe_matched_tail_ext=not args.no_synthetic_tail_ext,
+        aug_prob=args.aug_prob,
         source_balance_weights=args.source_balance_weights,
         is_train=True, seed=seed,
     )

@@ -152,8 +152,11 @@ class RouteBOnnxScorer:
     def __init__(self, onnx_path: str | Path, model_version: str = "kvoice-route-b", hidden_dim: int = 256, threads: int = 1):
         self.onnx_path = Path(onnx_path)
         self.model_version = model_version
-        self.hidden_dim = hidden_dim
         self.session = make_cpu_session(self.onnx_path, threads=threads)
+        for inp in self.session.get_inputs():
+            if inp.name == "h0" and len(inp.shape) == 2 and isinstance(inp.shape[1], int):
+                hidden_dim = int(inp.shape[1])
+        self.hidden_dim = hidden_dim
         self.reset()
 
     def reset(self) -> None:

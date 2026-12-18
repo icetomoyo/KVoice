@@ -196,6 +196,7 @@ class RouteBSessionDataset(Dataset):
         n_pure_silence: int = 0,
         sym_pause_noise_aug: bool = False,
         source_balance_weights: bool = False,
+        source_weight_cap: float = 4.0,
         seed: int = 42,
     ):
         self.sessions = sessions
@@ -226,7 +227,7 @@ class RouteBSessionDataset(Dataset):
                 n_other = b_counts[(src, lg, not y)]
                 if n_same > 0 and n_other > 0:
                     ratio = float(np.sqrt((n_same + n_other) / (2.0 * n_same)))
-                    source_weight_map[(src, lg, y)] = float(np.clip(ratio, 0.5, 4.0))
+                    source_weight_map[(src, lg, y)] = float(np.clip(ratio, 1.0 / max(source_weight_cap, 1.0), source_weight_cap))
                 else:
                     source_weight_map[(src, lg, y)] = 1.0
             self.source_weight_map = source_weight_map
@@ -734,7 +735,9 @@ def main() -> None:
     parser.add_argument("--mix-short-clips", type=int, default=0, help="Number of balanced smart-turn short clips to mix")
     parser.add_argument("--mix-pure-silence", type=int, default=0, help="Number of pure-silence/room-tone negative streams")
     parser.add_argument("--sym-pause-noise-aug", action="store_true", help="Apply symmetric Gaussian/zero-silence aug to BOTH turn_end and mid_turn pauses")
-    parser.add_argument("--source-balance-weights", action="store_true", help="Apply capped per-(source,language) class balancing weights [0.5, 4.0]")
+    parser.add_argument("--source-balance-weights", action="store_true", help="Apply capped per-(source,language) class balancing weights")
+    parser.add_argument("--source-weight-cap", type=float, default=4.0, help="Max per-source class balance weight cap (e.g. 1.3 for gentle balancing)")
+    parser.add_argument("--hidden-dim", type=int, default=None, help="Override GRU hidden dim (e.g. 320 for ~1.0M params <= 5MB FP32)")
     parser.add_argument("--teacher-ckpt", type=str, default=None)
     parser.add_argument("--teacher-gate-json", type=str, default=None, help="Required certified gate JSON to enable B2")
     args = parser.parse_args()
@@ -747,6 +750,8 @@ def main() -> None:
     cfg_b = dict(cfg["route_b"])
     if args.epochs is not None:
         cfg_b["epochs"] = args.epochs
+    if args.hidden_dim is not None:
+        cfg_b["hidden_dim"] = args.hidden_dim
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
@@ -786,6 +791,7 @@ def main() -> None:
         "n_pure_silence": args.mix_pure_silence,
         "sym_pause_noise_aug": args.sym_pause_noise_aug,
         "source_balance_weights": args.source_balance_weights,
+        "source_weight_cap": args.source_weight_cap,
         "seed": seed,
     }
     fe = CausalLogMelFrontend()
