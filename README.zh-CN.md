@@ -163,14 +163,16 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 
 | 模块 | 当前状态 | 说明 |
 |---|---|---|
-| **`kvoice-turn-hybrid-v1`** | **可直接集成** | 独立中英文离线 ONNX 轮次检测模型、零 PyTorch 运行时、打包脚本与完整评测框架，见 [`experiments/turn-detection/`](experiments/turn-detection/README.md)。 |
+| **`kvoice-turn-hybrid-v2-clean`（`v0.2.0`）** | **商用就绪（100% 零 SA）** | **100% 无 ShareAlike**（`MIT + Apache-2.0 + CC-BY-4.0`）离线包（`15.57 MB`，已内置 `silero-vad.onnx`）：463 对零样本严格盲测 `0.749`（中文 `0.699` / 混说 `0.817`）、**外部人机对话 `0.957`**、平均等待 `901 ms`（提前收句 `3.3×` Smart Turn）、中文改口 **`0/4` 抢话**、行为反事实 **三零满分（`0.0 / 0.0 / 0.0%`）通过**。 |
+| **`kvoice-turn-hybrid-v1`（`v0.1.0`）** | **研究极值版** | 含 `CAiRE/ASCEND`（`CC-BY-SA-4.0`）离线包（`13.44 MB`）：严格盲测 `0.795`、平均等待 `816 ms`、提前收句 `61.9%`。 |
 | **统一 OpenAI Audio 语音网关** | **设计与规范阶段** | 统一 HTTP 协议与本地/局域网/云端语音接入架构规范，见 [`docs/`](docs/README.md)。 |
 
 ### 诚实的能力边界与开源许可
 
+- **务必配合内置 `silero-vad.onnx`，不要挂在纯能量 VAD 上**：在 415 条真实收句实测中，纯能量 VAD 在 `-47 dBFS` 房噪下有 `33%–44%` 卡死不进静默，切换内置 `silero-vad.onnx`（`2.14 MB` MIT，`0.082 ms/32 ms`）后正常进静默率提升至 `97.4%` 近讲 / `95.9%` 远场。
 - **远场高回声多人会议室偏保守**：在 4–8 人远场中文会议录音（`AISHELL-4`）上，模型以不乱抢话为优先（约 `25%` 提前收句，其余稳妥退回 `1000 ms` 兜底）。
 - **起评静默底线**：不建议将 `min_silence_ms` 调低至 `< 350 ms`。默认推荐上线 `balanced` 档（`550 ms / 1000 ms`），纯单人近讲短指令场景再按需开放 `snappy_assistant` 档（`350 ms / 850 ms`）。
-- **数据来源与开源协议**：全程不采集任何用户日常语音。A 路线底座为 `openai/whisper-tiny`（MIT），微调语料包含 `pipecat-ai/smart-turn-data-v3.2-train`（CC-BY-4.0）、`CAiRE/ASCEND`（CC-BY-SA-4.0）、`edinburghcstr/ami`（CC-BY-4.0）与 `AISHELL-4`（Apache-2.0）；闭源商业软件随包分发权重前，请核对 `CC-BY-SA-4.0` 的署名与相同方式共享条款。
+- **数据来源与开源协议**：全程不采集任何用户日常语音。**`kvoice-turn-hybrid-v2-clean`（`v0.2.0`）实现 100% 零 SA / 零 NC**（`silero-vad` MIT、`openai/whisper-tiny` MIT、`AISHELL-4` Apache-2.0、`smart-turn-data-v3.2-train` CC-BY-4.0、`AMI` CC-BY-4.0），闭源商业随包分发仅需常规署名；研究版 `v1` 另含 `CAiRE/ASCEND`（`CC-BY-SA-4.0`）。
 
 ---
 

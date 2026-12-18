@@ -1,15 +1,13 @@
-"""Build the self-contained offline KBot release bundle: `models/release/kvoice-turn-hybrid-v1/`.
+"""Build self-contained offline KBot release bundles:
+  - `--variant v2-clean` (default): `models/release/kvoice-turn-hybrid-v2-clean/` (100% ZERO-SA Commercial Clean: MIT + Apache-2.0 + CC-BY-4.0, includes `silero-vad.onnx`, 15.58 MB total)
+  - `--variant v1`                : `models/release/kvoice-turn-hybrid-v1/` (Research edition including ASCEND CC-BY-SA-4.0, 13.44 MB)
 
-Bundle contents (total 13.43 MB, zero PyTorch / Transformers / KVoice HTTP dependency):
-  - `sentinel_b1_fp32.onnx`    (3.31 MB): Always-on 20 ms causal streaming GRU (`B1-3.0 h256`)
-  - `judge_a1_sel_int8.onnx`   (10.06 MB): On-demand 8 s Whisper-Tiny bilingual judge (`A1-Assistant SelINT8`)
-  - `whisper_mel_filters.bin`  (64 KB): Exact `(201, 80)` float32 Slaney mel filterbank
-  - `policy.json`              : Verified F3-Plus profiles, exact tensor contracts, SHA-256 checksums, metrics
-  - `test_vectors.json`        : Deterministic golden I/O vectors for cross-language runtime parity checks
+Zero PyTorch / Transformers / KVoice HTTP dependency at runtime.
 """
 
 from __future__ import annotations
 
+import argparse
 import shutil
 from pathlib import Path
 
@@ -22,12 +20,27 @@ from kvoice_td.hybrid import FRAME_SAMPLES, KVoiceHybridTurnDetector, SR
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Package self-contained offline KBot turn-detection bundle")
+    parser.add_argument("--variant", choices=("v2-clean", "v1"), default="v2-clean")
+    args = parser.parse_args()
+
     ensure_dirs()
-    out_dir = MODELS_DIR / "release" / "kvoice-turn-hybrid-v1"
+    is_clean = args.variant == "v2-clean"
+    bundle_id = "kvoice-turn-hybrid-v2-clean" if is_clean else "kvoice-turn-hybrid-v1"
+    out_dir = MODELS_DIR / "release" / bundle_id
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    b1_src = MODELS_DIR / "exports/phase3_0/kvoice-b1-30-h256-phase3_0/kvoice-b1-30-h256-phase3_0-step-fp32.onnx"
-    a1_src = MODELS_DIR / "exports/phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst-int8-dyn.onnx"
+    if is_clean:
+        b1_src = MODELS_DIR / "exports/phase4_clean/kvoice-b1-pure-phase4_clean/kvoice-b1-pure-phase4_clean-step-fp32.onnx"
+        a1_src = MODELS_DIR / "exports/phase4_clean/kvoice-a1-unfreeze-phase4_clean/kvoice-a1-unfreeze-phase4_clean-int8-dyn.onnx"
+        b1_model_name = "kvoice-b1-pure-phase4_clean-step-fp32 (100% zero-SA)"
+        a1_model_name = "kvoice-a1-unfreeze-phase4_clean-int8-dyn (100% zero-SA, selective INT8, FP32 attn+head)"
+    else:
+        b1_src = MODELS_DIR / "exports/phase3_0/kvoice-b1-30-h256-phase3_0/kvoice-b1-30-h256-phase3_0-step-fp32.onnx"
+        a1_src = MODELS_DIR / "exports/phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst-int8-dyn.onnx"
+        b1_model_name = "kvoice-b1-30-h256-phase3_0-step-fp32"
+        a1_model_name = "kvoice-a1-unfreeze-phase3_5_asst-int8-dyn (selective INT8, FP32 attn+head)"
+
     if not b1_src.exists() or not a1_src.exists():
         raise FileNotFoundError(f"Missing exported ONNX artifacts: b1={b1_src.exists()}, a1={a1_src.exists()}")
 
@@ -50,7 +63,7 @@ def main() -> None:
             "size_bytes": b1_dst.stat().st_size,
             "size_mb": round(b1_dst.stat().st_size / (1024**2), 3),
             "sha256": sha256_file(b1_dst),
-            "source_model": "kvoice-b1-30-h256-phase3_0-step-fp32",
+            "source_model": b1_model_name,
             "inputs": {
                 "audio_chunk": {"dtype": "float32", "shape": [1, 320], "desc": "20ms mono 16kHz PCM in [-1, 1]"},
                 "fe_state": {"dtype": "float32", "shape": [1, 240], "desc": "Initialize to zeros; pass new_fe_state next step"},
@@ -69,7 +82,7 @@ def main() -> None:
             "size_bytes": a1_dst.stat().st_size,
             "size_mb": round(a1_dst.stat().st_size / (1024**2), 3),
             "sha256": sha256_file(a1_dst),
-            "source_model": "kvoice-a1-unfreeze-phase3_5_asst-int8-dyn (selective INT8, FP32 attn+head)",
+            "source_model": a1_model_name,
             "inputs": {
                 "input_features": {
                     "dtype": "float32",
@@ -90,18 +103,94 @@ def main() -> None:
         },
     }
 
+    if is_clean:
+        sil_src = MODELS_DIR / "baselines" / "silero-vad.onnx"
+        if not sil_src.exists():
+            raise FileNotFoundError(f"Missing silero-vad.onnx at {sil_src}")
+        sil_dst = out_dir / "silero-vad.onnx"
+        shutil.copy2(sil_src, sil_dst)
+        files_meta["vad_silero"] = {
+            "filename": sil_dst.name,
+            "size_bytes": sil_dst.stat().st_size,
+            "size_mb": round(sil_dst.stat().st_size / (1024**2), 3),
+            "sha256": sha256_file(sil_dst),
+            "license": "MIT",
+            "recommended_hysteresis": {"frame_samples": 512, "context_samples": 64, "start_threshold": 0.50, "start_min_frames": 2, "end_threshold": 0.35},
+            "desc": "Silero VAD v5 ONNX (0.082ms/32ms frame); replaces energy VAD to prevent ambient noise timer resets.",
+        }
+
     total_mb = round(sum(f["size_bytes"] for f in files_meta.values()) / (1024**2), 3)
 
-    policy_doc = {
-        "bundle_id": "kvoice-turn-hybrid-v1",
-        "architecture": "F3-Plus (B1 Causal 50Hz Sentinel Veto + A1 Selective-INT8 Semantic Judge Weighted Confirmation)",
-        "languages": ["zh", "en", "zh-en"],
-        "sample_rate_hz": SR,
-        "chunk_samples_20ms": FRAME_SAMPLES,
-        "ring_buffer_seconds": 8,
-        "total_bundle_size_mb": total_mb,
-        "default_profile": "balanced",
-        "profiles": {
+    if is_clean:
+        profiles_doc = {
+            "balanced": {
+                "description": "Default recommended 100% zero-SA commercial profile (DEV-locked SAFE on 26 sessions, triple-zero behavioral CF pass).",
+                "min_silence_ms": 550.0,
+                "max_wait_ms": 1000.0,
+                "b1_gate": 0.50,
+                "w_a": 0.75,
+                "w_b": 0.25,
+                "thr_fused": 0.60,
+            },
+            "snappy_assistant": {
+                "description": "Faster 1-on-1 close-talk command profile (verified zero-shot on bilingual close-talk; do not lower min_silence_ms below 350ms).",
+                "min_silence_ms": 350.0,
+                "max_wait_ms": 850.0,
+                "b1_gate": 0.45,
+                "w_a": 0.70,
+                "w_b": 0.30,
+                "thr_fused": 0.50,
+            },
+        }
+        benchmarks_doc = {
+            "strict_same_speaker_463_pairs_auc": {"overall": 0.7466, "a1_standalone": 0.7492, "zh": 0.6989, "en": 0.7654, "zh_en": 0.8168, "pair_accuracy": 0.7689, "note": "100% zero-shot on ASCEND (never seen in training)"},
+            "ext_smart_turn_dialogue_auc": {"overall": 0.9568, "zh": 0.9355, "en": 0.9703},
+            "balanced_profile_26_sessions": {
+                "turn_barge_in_rate": 0.0667,
+                "model_only_barge_in_rate": 0.0222,
+                "mean_wait_ms": 901.3,
+                "p95_wait_ms": 1032.0,
+                "early_endpoint_rate": 0.3540,
+                "a1_skip_rate_pauses": 0.7240,
+                "behavioral_counterfactual_passed": True,
+                "pos_trigger_rate_delta": 0.0,
+                "neg_turn_barge_in_delta": 0.0,
+                "pause_only_false_trigger_rate": 0.0,
+            },
+            "snappy_assistant_zero_shot_close_talk": {
+                "turn_barge_in_rate": 0.0579,
+                "model_only_barge_in_rate": 0.0331,
+                "mean_wait_ms": 718.9,
+                "early_endpoint_rate": 0.5100,
+            },
+            "kbot_replay_checks": {
+                "chinese_self_correction_barge_in": "0/4 (vs Smart Turn v3.2 3/4)",
+                "dual_command_premature_split_rate_all_gaps": 0.0,
+                "dual_command_1500ms_clean_split_rate": 1.0,
+            },
+            "cpu_and_memory": {
+                "silero_vad_step_avg_ms": 0.082,
+                "b1_step_latency_p95_ms": 0.094,
+                "a1_call_latency_p95_ms": 27.4,
+                "combined_cpu_s_per_audio_min_with_silero": 0.46,
+                "b1_concurrent_4t_asr_missed_20ms_deadlines": "0/3000",
+                "total_delta_rss_mb_approx": 65,
+            },
+        }
+        licenses_doc = {
+            "zero_sharealike_verified": True,
+            "zero_noncommercial_verified": True,
+            "vad_base": "snakers4/silero-vad v5 (MIT)",
+            "route_a_base": "openai/whisper-tiny (MIT)",
+            "training_corpora": [
+                "pipecat-ai/smart-turn-data-v3.2-train (CC-BY-4.0)",
+                "edinburghcstr/ami (CC-BY-4.0)",
+                "AISHELL/AISHELL-4 (Apache-2.0)",
+            ],
+            "note": "100% ShareAlike-free (zero CC-BY-SA) and NonCommercial-free. Only standard MIT / Apache-2.0 / CC-BY-4.0 attribution notices required for commercial redistribution. No user private recordings were used.",
+        }
+    else:
+        profiles_doc = {
             "balanced": {
                 "description": "Default recommended profile for KBot desktop + noisy room safety (DEV-locked SAFE on 26 sessions).",
                 "min_silence_ms": 550.0,
@@ -120,9 +209,8 @@ def main() -> None:
                 "w_b": 0.40,
                 "thr_fused": 0.55,
             },
-        },
-        "files": files_meta,
-        "verified_benchmarks_single_thread_cpu": {
+        }
+        benchmarks_doc = {
             "strict_same_speaker_463_pairs_auc": {"overall": 0.7945, "zh": 0.7478, "en": 0.8134, "zh_en": 0.8494, "pair_accuracy": 0.8056},
             "ext_smart_turn_dialogue_auc": {"overall": 0.9312, "zh": 0.9442, "en": 0.9342},
             "balanced_profile_26_sessions": {
@@ -147,8 +235,9 @@ def main() -> None:
                 "b1_concurrent_4t_asr_missed_20ms_deadlines": "0/3000",
                 "total_delta_rss_mb_approx": 60,
             },
-        },
-        "licenses_and_provenance": {
+        }
+        licenses_doc = {
+            "zero_sharealike_verified": False,
             "route_a_base": "openai/whisper-tiny (MIT)",
             "training_corpora": [
                 "pipecat-ai/smart-turn-data-v3.2-train (CC-BY-4.0)",
@@ -157,7 +246,21 @@ def main() -> None:
                 "AISHELL/AISHELL-4 (Apache-2.0)",
             ],
             "note": "No user private recordings were used. Check CC-BY-SA-4.0 / CC-BY-4.0 attribution terms for commercial redistribution.",
-        },
+        }
+
+    policy_doc = {
+        "bundle_id": bundle_id,
+        "architecture": "F3-Plus (Silero VAD + B1 Causal 50Hz Sentinel Veto + A1 Selective-INT8 Semantic Judge Weighted Confirmation)" if is_clean else "F3-Plus (B1 Causal 50Hz Sentinel Veto + A1 Selective-INT8 Semantic Judge Weighted Confirmation)",
+        "languages": ["zh", "en", "zh-en"],
+        "sample_rate_hz": SR,
+        "chunk_samples_20ms": FRAME_SAMPLES,
+        "ring_buffer_seconds": 8,
+        "total_bundle_size_mb": total_mb,
+        "default_profile": "balanced",
+        "profiles": profiles_doc,
+        "files": files_meta,
+        "verified_benchmarks_single_thread_cpu": benchmarks_doc,
+        "licenses_and_provenance": licenses_doc,
     }
     write_json(out_dir / "policy.json", policy_doc)
 
@@ -216,7 +319,7 @@ def main() -> None:
             "expected_decision": dec_cmd.to_dict(),
         })
 
-    write_json(out_dir / "test_vectors.json", {"bundle_id": "kvoice-turn-hybrid-v1", "tolerance": 1e-4, "vectors": vectors})
+    write_json(out_dir / "test_vectors.json", {"bundle_id": bundle_id, "tolerance": 1e-4, "vectors": vectors})
     print(f"[package] Built standalone KBot bundle at {out_dir} ({total_mb:.3f} MB total)!", flush=True)
     for k, f in files_meta.items():
         print(f"  - {f['filename']:28s} {f['size_mb']:6.3f} MB  sha256={f['sha256'][:16]}...", flush=True)

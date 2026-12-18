@@ -513,6 +513,7 @@ def main() -> None:
     parser.add_argument("--aishell4-train-meetings", type=int, default=3)
     parser.add_argument("--aishell4-dev-meetings", type=int, default=2)
     parser.add_argument("--aishell4-eval-meetings", type=int, default=4)
+    parser.add_argument("--exclude-sa-train", action="store_true", help="Exclude all ShareAlike (CC-BY-SA) and NonCommercial sources from training splits and assert zero SA/NC in train outputs")
     args = parser.parse_args()
 
     ensure_dirs()
@@ -534,8 +535,13 @@ def main() -> None:
     st_audit, st_rows, st_ext_test = extract_smart_turn_clips(
         cfg, audio_dir, args.smart_turn_shards, args.smart_turn_train_per_lang, 0 if train_only else args.smart_turn_test_per_lang
     )
+    ascend_utts = (
+        []
+        if (args.exclude_sa_train or args.ascend_train_shards <= 0)
+        else parse_ascend_utterances(cfg, train_shards=args.ascend_train_shards, train_only=train_only)
+    )
     raw_utts = (
-        parse_ascend_utterances(cfg, train_shards=args.ascend_train_shards, train_only=train_only)
+        ascend_utts
         + parse_ami_utterances(
             cfg,
             max_per_split=args.ami_max_per_split,
@@ -619,6 +625,20 @@ def main() -> None:
             f"train_sessions={len(sess_train)}",
             flush=True,
         )
+        train_lic_clips = Counter(str(r.get("license", "")).lower() for r in tr_c)
+        train_lic_pauses = Counter(str(r.get("license", "")).lower() for r in tr_p)
+        train_lic_sessions = Counter(str(p.get("license", "")).lower() for s in sess_train for p in s.get("pauses", []))
+        if args.exclude_sa_train:
+            for name_l, cnt in (("train_clips", train_lic_clips), ("train_real_pauses", train_lic_pauses), ("sessions_train", train_lic_sessions)):
+                bad = [lic for lic in cnt if ("sa" in lic) or ("nc" in lic) or ("gpl" in lic)]
+                if bad:
+                    raise RuntimeError(f"Zero-SA guard FAILED in {name_l}: found disallowed licenses {bad}")
+            print(
+                f"[prepare] ZERO-SA COMMERCIAL LICENSE AUDIT PASSED: clips={dict(train_lic_clips)}, "
+                f"pauses={dict(train_lic_pauses)}, sessions={dict(train_lic_sessions)}",
+                flush=True,
+            )
+
         write_jsonl(out_dir / "train_clips.jsonl", tr_c)
         write_jsonl(out_dir / "train_real_pauses.jsonl", tr_p)
         write_jsonl(out_dir / "sessions_train.jsonl", sess_train)
@@ -627,6 +647,12 @@ def main() -> None:
             "out_subdir": args.out_subdir,
             "frozen_eval_from": args.freeze_eval_from,
             "frozen_eval_sha256": frozen_hashes,
+            "zero_sa_train_verified": bool(args.exclude_sa_train),
+            "train_license_counts": {
+                "train_clips": dict(train_lic_clips),
+                "train_real_pauses": dict(train_lic_pauses),
+                "sessions_train": dict(train_lic_sessions),
+            },
             "env": collect_env_metadata(),
             "seed": seed,
             "isolation_real_pauses": iso_real,

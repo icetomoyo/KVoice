@@ -163,14 +163,16 @@ python experiments/turn-detection/tests/test_hybrid_release.py
 
 | Module | Status | Overview |
 |---|---|---|
-| **`kvoice-turn-hybrid-v1`** | **Ready to Ship** | Standalone bilingual offline ONNX turn detector, zero-PyTorch runtime, packager, and full benchmark suite in [`experiments/turn-detection/`](experiments/turn-detection/README.md). |
+| **`kvoice-turn-hybrid-v2-clean` (`v0.2.0`)** | **Commercial Ready (Zero-SA)** | **100% ShareAlike-free** (`MIT + Apache-2.0 + CC-BY-4.0`) offline bundle (`15.57 MB`, incl. `silero-vad.onnx`): `0.749` strict blind AUC (zero-shot ASCEND, `zh 0.699 / zh-en 0.817`), **`0.957` dialogue AUC**, `901 ms` mean wait (`3.3×` early endpoint vs Smart Turn), `0/4` Mandarin self-corrections, and **triple-zero (`0.0 / 0.0 / 0.0%`) behavioral CF pass**. |
+| **`kvoice-turn-hybrid-v1` (`v0.1.0`)** | **Research Edition** | Peak close-talk bilingual bundle (`13.44 MB`, incl. `CAiRE/ASCEND` `CC-BY-SA-4.0`): `0.795` strict AUC, `816 ms` mean wait, `61.9%` early endpoint. |
 | **Unified OpenAI Audio Gateway** | **Design & Spec** | Architecture & HTTP contract in [`docs/`](docs/README.md) for accessing local speech models, LAN services, and authorized cloud providers through a single OpenAI-compatible interface. |
 
 ### Honest Limitations & Data Provenance
 
+- **Use bundled `silero-vad.onnx` instead of energy-only VAD**: On 415 real turn-ends, energy-only VAD stuck on `33%–44%` of normal `-47 dBFS` room-noise pauses, whereas `silero-vad.onnx` (`2.14 MB` MIT, `0.082 ms/32 ms`) cleanly reached `97.4%` close-talk / `95.9%` far-field silence detection.
 - **Far-field reverberant multi-speaker rooms**: On 4–8 speaker far-field Mandarin conference recordings (`AISHELL-4`), the model intentionally stays conservative (`~25%` early endpointing, safely falling back to `1000 ms`) to prevent false interruptions.
 - **Minimum silence floor**: Do not set `min_silence_ms < 350 ms`. Ship with `balanced` (`550 ms / 1000 ms`) by default and offer `snappy_assistant` (`350 ms / 850 ms`) for close-talk single-speaker commands.
-- **Data provenance & licenses**: No private user voice data was collected or used. Route A builds on `openai/whisper-tiny` (MIT); fine-tuning corpora include `pipecat-ai/smart-turn-data-v3.2-train` (CC-BY-4.0), `CAiRE/ASCEND` (CC-BY-SA-4.0), `edinburghcstr/ami` (CC-BY-4.0), and `AISHELL-4` (Apache-2.0). Review `CC-BY-SA-4.0` attribution/share-alike requirements before closed-source commercial redistribution of weights.
+- **Data provenance & licenses**: No private user voice data was collected or used. **`kvoice-turn-hybrid-v2-clean` (`v0.2.0`)** is **100% ShareAlike-free and NonCommercial-free** (`snakers4/silero-vad` MIT, `openai/whisper-tiny` MIT, `AISHELL-4` Apache-2.0, `smart-turn-data-v3.2-train` CC-BY-4.0, `AMI` CC-BY-4.0 — standard attribution only for closed-source commercial shipping). The research edition `v1` additionally includes `CAiRE/ASCEND` (`CC-BY-SA-4.0`).
 
 ---
 

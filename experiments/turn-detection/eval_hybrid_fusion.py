@@ -16,6 +16,7 @@ Compares standalone A0, A1-Assistant SelINT8, B1-3.0 h256 FP32, and Hybrid F1/F2
 
 from __future__ import annotations
 
+import argparse
 import os
 import time
 from pathlib import Path
@@ -296,6 +297,12 @@ class HybridDualCommandScorer:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Leak-free empirical benchmark of A1 + B1 Hybrid Fusion")
+    parser.add_argument("--a1-onnx", type=str, default=None, help="Path to Route A ONNX (defaults to Phase 3.5 SelINT8)")
+    parser.add_argument("--b1-onnx", type=str, default=None, help="Path to Route B ONNX (defaults to Phase 3.0 h256 FP32)")
+    parser.add_argument("--out-name", type=str, default="hybrid_fusion_report.json")
+    args = parser.parse_args()
+
     torch.set_num_threads(1)
     os.environ["OMP_NUM_THREADS"] = "1"
     os.environ["MKL_NUM_THREADS"] = "1"
@@ -312,8 +319,8 @@ def main() -> None:
     probe_delays = cfg["route_a"]["pause_eval_points_ms"]
     vad = SileroFrameVad(MODELS_DIR / "baselines/silero-vad.onnx", threads=1)
 
-    a1_path = MODELS_DIR / "exports/phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst-int8-dyn.onnx"
-    b1_path = MODELS_DIR / "exports/phase3_0/kvoice-b1-30-h256-phase3_0/kvoice-b1-30-h256-phase3_0-step-fp32.onnx"
+    a1_path = Path(args.a1_onnx) if args.a1_onnx else (MODELS_DIR / "exports/phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst/kvoice-a1-unfreeze-phase3_5_asst-int8-dyn.onnx")
+    b1_path = Path(args.b1_onnx) if args.b1_onnx else (MODELS_DIR / "exports/phase3_0/kvoice-b1-30-h256-phase3_0/kvoice-b1-30-h256-phase3_0-step-fp32.onnx")
     a0_path = MODELS_DIR / "baselines/smart-turn-v3.2-cpu.onnx"
 
     a1_sc = SmartTurnOnnxScorer(a1_path, "a1_asst_sel_int8", threads=1)
@@ -631,7 +638,7 @@ def main() -> None:
             "behavioral_cf_eval": cf_f3,
         },
     }
-    out_p = ARTIFACTS_DIR / "hybrid_fusion_report.json"
+    out_p = ARTIFACTS_DIR / args.out_name
     write_json(out_p, report)
     print(f"\n[hybrid] DONE in {time.perf_counter() - t0:.1f}s! Report written to {out_p}", flush=True)
     print("\n=== STRICT_HARD 463 PAIRS ===")

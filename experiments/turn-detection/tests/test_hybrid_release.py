@@ -16,10 +16,11 @@ from pathlib import Path
 
 import numpy as np
 
-from kvoice_td.common import MODELS_DIR
+from kvoice_td.common import MODELS_DIR, sha256_file
 from kvoice_td.hybrid import KVoiceHybridTurnDetector, PureNumpyWhisperMel, SR
 
 BUNDLE_DIR = MODELS_DIR / "release" / "kvoice-turn-hybrid-v1"
+BUNDLE_V2_CLEAN = MODELS_DIR / "release" / "kvoice-turn-hybrid-v2-clean"
 
 
 def test_zero_torch_and_transformers_import_in_subprocess() -> None:
@@ -99,8 +100,37 @@ def test_bundle_golden_vectors_reset_and_causal_guardrails() -> None:
     assert dec_resumed.should_end is False and dec_resumed.reason == "stale_discarded"
 
 
+def test_v2_clean_zero_sa_bundle_and_silero_vad() -> None:
+    if not (BUNDLE_V2_CLEAN / "policy.json").exists():
+        return
+    pol = json.loads((BUNDLE_V2_CLEAN / "policy.json").read_text(encoding="utf-8"))
+    lic = pol["licenses_and_provenance"]
+    assert lic["zero_sharealike_verified"] is True
+    assert lic["zero_noncommercial_verified"] is True
+    for c in lic["training_corpora"]:
+        low = c.lower()
+        assert "sa" not in low and "nc" not in low and "ascend" not in low, f"Disallowed SA/NC corpus in v2-clean: {c}"
+
+    # Verify bundled silero-vad.onnx integrity
+    vad_info = pol["files"]["vad_silero"]
+    vad_p = BUNDLE_V2_CLEAN / vad_info["filename"]
+    assert vad_p.exists() and sha256_file(vad_p) == vad_info["sha256"]
+
+    # Verify zero-torch load + golden vectors on v2-clean
+    det = KVoiceHybridTurnDetector.from_bundle(BUNDLE_V2_CLEAN, profile="balanced", threads=1, verify_sha256=True)
+    tv = json.loads((BUNDLE_V2_CLEAN / "test_vectors.json").read_text(encoding="utf-8"))
+    tol = float(tv["tolerance"])
+    v_sil = [v for v in tv["vectors"] if v["name"] == "pure_silence_1s"][0]
+    det.reset()
+    p_b1 = det.feed_audio(np.zeros(SR, dtype=np.float32))
+    dec = det.check_pause(vad_silence_ms=600.0)
+    assert abs(p_b1 - v_sil["expected_p_b1"]) <= tol
+    assert dec.should_end is False and dec.reason == "b1_veto" and dec.judge_called is False
+
+
 if __name__ == "__main__":
     test_zero_torch_and_transformers_import_in_subprocess()
     test_pure_numpy_whisper_mel_parity_and_silence_safety()
     test_bundle_golden_vectors_reset_and_causal_guardrails()
+    test_v2_clean_zero_sa_bundle_and_silero_vad()
     print("ALL HYBRID RELEASE TESTS PASSED!")

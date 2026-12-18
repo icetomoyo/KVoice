@@ -544,16 +544,31 @@ def main() -> None:
         # - Meeting-room stress (AISHELL-4 + AMI) capped as anti-barge-in supplement (~23% of total, ~1:1.3)
         # Prevents conference-room 3.5:1 negative skew from suppressing clean short voice commands!
         rng_mix = np.random.default_rng(seed + 4040)
-        caps = {
-            ("pipecat-ai/smart-turn-data-v3.2-train", True): 99999,
-            ("pipecat-ai/smart-turn-data-v3.2-train", False): 99999,
-            ("CAiRE/ASCEND", True): 2200,
-            ("CAiRE/ASCEND", False): 2500,
-            ("AISHELL/AISHELL-4", True): 600,
-            ("AISHELL/AISHELL-4", False): 750,
-            ("edinburghcstr/ami", True): 700,
-            ("edinburghcstr/ami", False): 850,
-        }
+        has_ascend = any(r.get("source") == "CAiRE/ASCEND" for r in train_rows)
+        if has_ascend:
+            caps = {
+                ("pipecat-ai/smart-turn-data-v3.2-train", True): 99999,
+                ("pipecat-ai/smart-turn-data-v3.2-train", False): 99999,
+                ("CAiRE/ASCEND", True): 2200,
+                ("CAiRE/ASCEND", False): 2500,
+                ("AISHELL/AISHELL-4", True): 600,
+                ("AISHELL/AISHELL-4", False): 750,
+                ("edinburghcstr/ami", True): 700,
+                ("edinburghcstr/ami", False): 850,
+            }
+        else:
+            # Zero-SA Commercial Clean Assistant-First Distribution:
+            # Keep every real corpus ~1:1.15 balanced (NEVER 2.3:1 neg-skewed!) so real pauses aren't suppressed!
+            n_a4_pos = sum(1 for r in train_rows if r.get("source") == "AISHELL/AISHELL-4" and r["is_turn_end"])
+            n_ami_pos = sum(1 for r in train_rows if r.get("source") == "edinburghcstr/ami" and r["is_turn_end"])
+            caps = {
+                ("pipecat-ai/smart-turn-data-v3.2-train", True): 99999,
+                ("pipecat-ai/smart-turn-data-v3.2-train", False): 99999,
+                ("AISHELL/AISHELL-4", True): 1800,
+                ("AISHELL/AISHELL-4", False): int(round(max(n_a4_pos, 600) * 1.15)),
+                ("edinburghcstr/ami", True): 1800,
+                ("edinburghcstr/ami", False): int(round(max(n_ami_pos, 600) * 1.15)),
+            }
         buckets: dict[tuple[str, bool], list[dict[str, Any]]] = {}
         for r in train_rows:
             k = (str(r.get("source", "unk")), bool(r["is_turn_end"]))
