@@ -271,9 +271,16 @@ def export_route_a(
     fp32_pass = diff_fp32 <= fp32_tol
 
     dyn_int8_path = out_dir / f"{model_version}-int8-dyn.onnx"
+    # Phase 3.5 selective quantization: keep non-weight attention MatMuls + tiny pooling & classifier head in FP32!
+    m_onnx = onnx.load(str(fp32_path))
+    sel_exclude = [
+        n.name for n in m_onnx.graph.node
+        if ("/self_attn/MatMul" in n.name or "/pool_attention/" in n.name or "/classifier/" in n.name)
+    ]
     quantize_dynamic(
         model_input=str(fp32_path), model_output=str(dyn_int8_path),
         weight_type=QuantType.QInt8, op_types_to_quantize=["MatMul", "Gemm"],
+        nodes_to_exclude=sel_exclude,
     )
 
     real_quant_dyn = verify_real_audio_quant_route_a(fp32_path, dyn_int8_path, real_pause_rows, int8_tol=int8_tol)

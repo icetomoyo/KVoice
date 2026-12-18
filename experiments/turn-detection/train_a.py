@@ -501,6 +501,8 @@ def main() -> None:
     parser.add_argument("--no-synthetic-tail-ext", action="store_true", help="Replace existing tail ONLY (no 0-550ms synthetic tail extension)")
     parser.add_argument("--aug-prob", type=float, default=0.60, help="Probability of sampling noise-augmented view per epoch (e.g. 0.30 for light aug)")
     parser.add_argument("--real-pause-matched-prefixes", action="store_true", help="Replace real-corpus short clips with duration-matched 200-750ms real stream prefixes")
+    parser.add_argument("--assistant-mix", action="store_true", help="KBot 1-on-1 assistant-first balanced mix (~77% dialogue/close-talk, ~23% meeting-room stress, ~1:1.1 pos/neg)")
+    parser.add_argument("--false-cut-weight", type=float, default=None, help="Override false-cut BCE weight (default from config; e.g. 1.2 for assistant mix)")
     parser.add_argument("--source-balance-weights", action="store_true", help="Cap-balanced per-(source,lang) class weighting")
     parser.add_argument("--run-name", type=str, default="route_a_phase2_2")
     args = parser.parse_args()
@@ -534,6 +536,43 @@ def main() -> None:
             flush=True,
         )
         train_rows = st_only + matched_rp
+
+    if args.assistant_mix:
+        # KBot 1-on-1 Voice Assistant-First Distribution:
+        # - 100% smart-turn human-AI dialogue (1:1 balanced zh/en)
+        # - Close-talk bilingual ASCEND balanced (~1:1.15)
+        # - Meeting-room stress (AISHELL-4 + AMI) capped as anti-barge-in supplement (~23% of total, ~1:1.3)
+        # Prevents conference-room 3.5:1 negative skew from suppressing clean short voice commands!
+        rng_mix = np.random.default_rng(seed + 4040)
+        caps = {
+            ("pipecat-ai/smart-turn-data-v3.2-train", True): 99999,
+            ("pipecat-ai/smart-turn-data-v3.2-train", False): 99999,
+            ("CAiRE/ASCEND", True): 2200,
+            ("CAiRE/ASCEND", False): 2500,
+            ("AISHELL/AISHELL-4", True): 600,
+            ("AISHELL/AISHELL-4", False): 750,
+            ("edinburghcstr/ami", True): 700,
+            ("edinburghcstr/ami", False): 850,
+        }
+        buckets: dict[tuple[str, bool], list[dict[str, Any]]] = {}
+        for r in train_rows:
+            k = (str(r.get("source", "unk")), bool(r["is_turn_end"]))
+            buckets.setdefault(k, []).append(r)
+        mixed: list[dict[str, Any]] = []
+        mix_summary = {}
+        for (src, lbl), items in sorted(buckets.items()):
+            cap = caps.get((src, lbl), 1000)
+            if len(items) > cap:
+                idx_p = rng_mix.choice(len(items), size=cap, replace=False)
+                chosen = [items[int(i)] for i in sorted(idx_p)]
+            else:
+                chosen = items
+            mixed.extend(chosen)
+            mix_summary[f"{src}|{'pos' if lbl else 'neg'}"] = len(chosen)
+        n_p = sum(1 for r in mixed if r["is_turn_end"])
+        n_n = len(mixed) - n_p
+        print(f"[train_a] Assistant-First mix: total={len(mixed)} (pos={n_p}, neg={n_n}, ratio={n_n/max(n_p,1):.2f}:1) | {mix_summary}", flush=True)
+        train_rows = mixed
     if args.max_train:
         train_rows = train_rows[: args.max_train]
     print(f"[train_a] Data={args.data_subdir} | train_clips={len(train_rows)} (+{args.mix_pure_silence} pure_sil), dev_clips={len(dev_rows)}", flush=True)
@@ -581,6 +620,7 @@ def main() -> None:
     s1_params = model.set_trainable_stage("head_only")
     grad_accum_s1 = max(1, s1_cfg["effective_batch_size"] // s1_cfg["micro_batch_size"])
     head_params = [p for p in model.parameters() if p.requires_grad]
+    fcw = args.false_cut_weight if args.false_cut_weight is not None else ra["false_cut_weight"]
     s1_res = train_stage(
         model=model,
         stage_name="head_only",
@@ -591,7 +631,7 @@ def main() -> None:
         epochs=s1_epochs,
         param_groups=[{"params": head_params, "lr": s1_cfg["lr"], "weight_decay": s1_cfg["weight_decay"]}],
         grad_accum=grad_accum_s1,
-        false_cut_weight=ra["false_cut_weight"],
+        false_cut_weight=fcw,
         save_path=run_dir / "a1_head_only_best.pt",
     )
 
@@ -617,7 +657,7 @@ def main() -> None:
             {"params": head_trainable, "lr": s2_cfg["head_lr"], "weight_decay": s2_cfg["weight_decay"]},
         ],
         grad_accum=grad_accum_s2,
-        false_cut_weight=ra["false_cut_weight"],
+        false_cut_weight=fcw,
         save_path=run_dir / "a1_partial_unfreeze_best.pt",
     )
 
