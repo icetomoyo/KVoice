@@ -1,16 +1,14 @@
-# KVoice 设计入口
+# KVoice 设计与研究入口
 
-KVoice 面向需要统一语音接口的应用和自托管用户。用同一套 OpenAI Audio HTTP 请求访问本机模型、现有语音服务和显式授权的云端供应商。首要验证中文离线推理和私有协议转换。
-
-**当前阶段为调研与设计。** 示例均用于定义预期行为，尚无可执行软件。KBot 是首个目标客户端，两个项目可独立使用。
+KVoice 面向 **KBot** 及自托管离线语音应用，包含两条并行演进的能力主线：
+1. **本地离线自研语音前端链条与 `@kvoice/runtime`**（核心推进中）：覆盖 VAD（内置 MIT Silero VAD）、KWS 唤醒词、Turn Detection（[`kvoice-turn-hybrid`](../README.zh-CN.md) v0.2.1 已生产就绪）、Offline-on-Turn 中英混说 ASR，统一收口为零 Python Node ESM 运行时。
+2. **统一 OpenAI Audio HTTP 语音网关规范**（可选外层服务壳）：用同一套 HTTP 接口路由本机模型、局域网服务与显式授权云端上游。
 
 | 建议阅读顺序 | 内容 |
 |---|---|
-| [1. 调研与源码索引](research/waav-and-local-speech.md) | WaaV 1.4.0 已有什么，其他开源项目能复用什么，哪些未证实 |
-| [2. 产品与架构](design/architecture.md) | 本机、局域网与云端部署，模型管理，供应商接入，KBot Live 的边界 |
-| [3. HTTP 契约](design/openai-audio.md) | 转写、合成、音色、格式、取消、权限与错误处理 |
-| [4. 交接与验证顺序](handoff.md) | 如何比较复用和自建，第一轮原型与测试要求 |
-
-独立研究线见[中英文轮次检测 A/B 训练与交接](research/turn-detection-training.md)。训练、评测和导出可与网关并行。首个使用方 KBot 在本机推理并独立决定何时收句，不要求启动 KVoice。
-
-第一件事是拿同一组音频、同一套上游做对照，判断用户能否在低部署成本下完成离线识别与合成。先验证再确定底层实现。
+| [1. 全链路自研蓝图（M0–M3）](design/speech-chain-blueprint.md) | 通用离线语音前端架构、`@kvoice/runtime` 契约与分阶段门禁 |
+| [2. `KVoice-ASR-Nano` 规格与基线实测](design/kvoice-asr-nano.md) | 400 条公开冻结集四家同题实测对比 + `Qwen3-ASR-0.6B` 中英专精裁剪蒸馏方案 |
+| [3. 数据与模型合规政策（DATA_POLICY）](compliance/DATA_POLICY.md) | 零 SA / 零 NC / 标准 OSI 铁律、`.venv-teacher` 隔离与白/黑名单（[registry.json](compliance/registry.json)） |
+| [4. 离线 ASR 前沿与成熟方案调研](research/asr-distillation-and-architectures.md) | 非自回归/跳帧架构、Qwen3-ASR/FireRedASR2 教师蒸馏与语料许可审计 |
+| [5. 轮次检测原始训练设计](research/turn-detection-training.md) | 已落地的 `kvoice-turn-hybrid` A/B 路线研究与验收口径 |
+| [6. OpenAI Audio 网关调研与架构](research/waav-and-local-speech.md) | [产品与网关架构](design/architecture.md) · [HTTP 契约](design/openai-audio.md) · [初始交接顺序](handoff.md) |

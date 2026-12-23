@@ -1,0 +1,240 @@
+{"id": "zh_001", "category": "daily_zh", "text": "帮我打开今天的日程表看看下午有哪些会议", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_002", "category": "daily_zh", "text": "把桌面上那个需求文档发到工作群里", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_003", "category": "daily_zh", "text": "明天早上八点半提醒我给客户回个电话", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_004", "category": "daily_zh", "text": "查一下明天上海的天气需不需要带伞", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_005", "category": "daily_zh", "text": "帮我总结一下刚刚收到的那封长邮件", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_006", "category": "daily_zh", "text": "把屏幕亮度调低一点现在太刺眼了", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_007", "category": "daily_zh", "text": "帮我设一个二十五分钟的专注倒计时", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_008", "category": "daily_zh", "text": "先别念了把语音播报停一下", "terms": [], "kws_label": null, "notes": "打断短句"}
+{"id": "zh_009", "category": "daily_zh", "text": "刚才那段话我没听清你再重复一遍", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_010", "category": "daily_zh", "text": "帮我在下载文件夹里找一下最新的合同扫描件", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_011", "category": "daily_zh", "text": "把当前窗口切到左侧半屏方便对照着看", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_012", "category": "daily_zh", "text": "记一条待办今天下班前把报销单提交上去", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_013", "category": "daily_zh", "text": "帮我翻译一下剪贴板里的那段英文说明", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_014", "category": "daily_zh", "text": "把音量调小一半别吵到旁边同事", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_015", "category": "daily_zh", "text": "看看今天还有哪些未完成的高优先级任务", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_016", "category": "daily_zh", "text": "帮我起草一封简短的回复告诉对方周五前能搞定", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_017", "category": "daily_zh", "text": "把刚才讨论的三个要点整理成无序列表", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_018", "category": "daily_zh", "text": "搜索一下我上个月写的关于语音延迟的笔记", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_019", "category": "daily_zh", "text": "先暂停一下别继续执行后面的步骤", "terms": [], "kws_label": null, "notes": "刹车指令"}
+{"id": "zh_020", "category": "daily_zh", "text": "帮我把这段文字润色得更正式更简洁一点", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_021", "category": "daily_zh", "text": "打开计算器顺便帮我算一下税后到手大概多少", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_022", "category": "daily_zh", "text": "把最近打开的三个文档都关闭释放一下内存", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_023", "category": "daily_zh", "text": "现在电脑风扇怎么转得这么响看看是谁占满处理器了", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_024", "category": "daily_zh", "text": "帮我查一下附近有没有评价好一点的咖啡馆", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_025", "category": "daily_zh", "text": "把这篇长文章的核心结论提炼成三句话给我", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_026", "category": "daily_zh", "text": "新建一个空白笔记标题叫本周迭代复盘", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_027", "category": "daily_zh", "text": "帮我核对一下这份名单里有没有重复的人名", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_028", "category": "daily_zh", "text": "把浏览器里没用的标签页清一清只留工作相关的", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_029", "category": "daily_zh", "text": "今天下午三点的评审会往后推迟半小时通知大家", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_030", "category": "daily_zh", "text": "截一张当前屏幕的图保存到图片目录里", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_031", "category": "daily_zh", "text": "帮我找一下去年第四季度的营收汇总表格", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_032", "category": "daily_zh", "text": "把麦克风先静音等我叫你的时候再打开", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_033", "category": "daily_zh", "text": "这两份方案有什么本质区别帮我列个对比表", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_034", "category": "daily_zh", "text": "不用这么详细直接告诉我最后能不能上线就行", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_035", "category": "daily_zh", "text": "帮我把刚才生成的会议纪要导出成标准文档", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_036", "category": "daily_zh", "text": "看看无线网络是不是断了怎么网页一直打不开", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_037", "category": "daily_zh", "text": "把明天的机票行程信息添加到系统日历里面", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_038", "category": "daily_zh", "text": "帮我把这些零散的想法归类整理成一个大纲", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_039", "category": "daily_zh", "text": "现在几点了离下一次站会还有多久", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_040", "category": "daily_zh", "text": "打开音乐播放器放点轻音乐不要带歌词的", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_041", "category": "daily_zh", "text": "帮我检查一下这篇文章里有没有错别字和病句", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_042", "category": "daily_zh", "text": "把刚刚那个提醒取消掉我已经处理完了", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_043", "category": "daily_zh", "text": "给我讲一下这个报错大概是什么原因引起的", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_044", "category": "daily_zh", "text": "帮我按时间倒序排列这个文件夹里的所有照片", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_045", "category": "daily_zh", "text": "十分钟后提醒我站起来喝口水活动一下肩膀", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_046", "category": "daily_zh", "text": "把深色模式切换回浅色模式白天看不清字", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_047", "category": "daily_zh", "text": "帮我查一下下周一是不是法定节假日", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_048", "category": "daily_zh", "text": "把这个链接收藏到稍后阅读列表里", "terms": [], "kws_label": null, "notes": "自然语速"}
+{"id": "zh_049", "category": "daily_zh", "text": "好的没问题就按你刚才说的方案直接推进", "terms": [], "kws_label": null, "notes": "确认短句"}
+{"id": "zh_050", "category": "daily_zh", "text": "停一下不要动鼠标等我先确认这一步", "terms": [], "kws_label": null, "notes": "刹车指令"}
+{"id": "cs_001", "category": "code_switch_tech", "text": "把 git branch 切到 main 分支然后跑一下 pytest", "terms": ["git branch", "main", "pytest"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_002", "category": "code_switch_tech", "text": "看一下 onnxruntime 在 Windows 上是不是又报 DLL 冲突了", "terms": ["onnxruntime", "Windows", "DLL"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_003", "category": "code_switch_tech", "text": "帮我把最新的 commit 推到 origin 上然后提一个 PR", "terms": ["commit", "origin", "PR"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_004", "category": "code_switch_tech", "text": "检查一下 Docker 容器有没有正常启动顺便看下日志", "terms": ["Docker"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_005", "category": "code_switch_tech", "text": "这个 TypeScript 文件里的 interface 定义和后端 JSON 对不上", "terms": ["TypeScript", "interface", "JSON"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_006", "category": "code_switch_tech", "text": "用 uv sync 同步一下 Python 虚拟环境别用全局 pip", "terms": ["uv sync", "Python", "pip"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_007", "category": "code_switch_tech", "text": "把 API key 写进环境变量千万别直接提交到 GitHub", "terms": ["API key", "GitHub"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_008", "category": "code_switch_tech", "text": "帮我写一个 SQLite 查询统计最近七天的活跃 session", "terms": ["SQLite", "session"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_009", "category": "code_switch_tech", "text": "在 PowerShell 里跑一下 npm run build 看有没有类型报错", "terms": ["PowerShell", "npm run build"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_010", "category": "code_switch_tech", "text": "把 Whisper 的 encoder 剪掉几层再测一下 CPU 上的 RTF", "terms": ["Whisper", "encoder", "CPU", "RTF"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_011", "category": "code_switch_tech", "text": "从 HuggingFace 和 ModelScope 分别校验一下权重文件的 SHA256", "terms": ["HuggingFace", "ModelScope", "SHA256"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_012", "category": "code_switch_tech", "text": "这个 Node ESM 模块必须支持宿主注入 onnxruntime-node", "terms": ["Node", "ESM", "onnxruntime-node"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_013", "category": "code_switch_tech", "text": "用 RTX 5080 跑 LoRA 微调的时候记得打开 BF16 混合精度", "terms": ["RTX 5080", "LoRA", "BF16"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_014", "category": "code_switch_tech", "text": "看一下 CI 流水线为什么在 macOS ARM64 节点上超时了", "terms": ["CI", "macOS", "ARM64"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_015", "category": "code_switch_tech", "text": "把 VAD 的 threshold 调高一点减少机械键盘的误触发", "terms": ["VAD", "threshold"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_016", "category": "code_switch_tech", "text": "在 Electron 主进程里不要跑重推理全部丢进 Worker 线程", "terms": ["Electron", "Worker"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_017", "category": "code_switch_tech", "text": "核对一下 README 和 LICENSE 里的 Apache 2.0 署名有没有漏", "terms": ["README", "LICENSE", "Apache 2.0"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_018", "category": "code_switch_tech", "text": "用 SSH 连上局域网那台 Linux 服务器看下显存占用", "terms": ["SSH", "Linux"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_019", "category": "code_switch_tech", "text": "帮我把 Qwen3-ASR 装进独立的 venv-teacher 隔离环境里", "terms": ["Qwen3-ASR", "venv-teacher"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_020", "category": "code_switch_tech", "text": "把这段 HTTP SSE 流式接口改写成标准的 WebSocket 协议", "terms": ["HTTP", "SSE", "WebSocket"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_021", "category": "code_switch_tech", "text": "对比一下 Zipformer CTC 和 FastConformer TDT 的离线延迟", "terms": ["Zipformer", "CTC", "FastConformer", "TDT"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_022", "category": "code_switch_tech", "text": "跑完 INT8 量化之后一定要把敏感层保留回 FP32 验证一下", "terms": ["INT8", "FP32"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_023", "category": "code_switch_tech", "text": "把 MCP server 的配置文件重新加载一遍刚才改了端口", "terms": ["MCP", "server"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_024", "category": "code_switch_tech", "text": "用 curl 测一下本地的 OpenAI Audio 接口返回状态码是不是 200", "terms": ["curl", "OpenAI Audio"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_025", "category": "code_switch_tech", "text": "帮我做一次 git rebase 把这几个琐碎的 fix commit 合并成一个", "terms": ["git rebase", "fix", "commit"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_026", "category": "code_switch_tech", "text": "把音频重采样成 16kHz 单声道 Float32 PCM 再送给模型", "terms": ["16kHz", "Float32", "PCM"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_027", "category": "code_switch_tech", "text": "查一下 Common Voice 的 CC0 数据集里有多少小时已验证中文", "terms": ["Common Voice", "CC0"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_028", "category": "code_switch_tech", "text": "在 KBot 里配置一个 fallback 策略本地挂了不要偷偷切云端", "terms": ["KBot", "fallback"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_029", "category": "code_switch_tech", "text": "把测试脚本里的 mock 数据替换成真实麦克风采集的 WAV 文件", "terms": ["mock", "WAV"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_030", "category": "code_switch_tech", "text": "看一下 CUDA 驱动和 PyTorch 版本匹不匹配别跑着跑着 OOM 了", "terms": ["CUDA", "PyTorch", "OOM"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_031", "category": "code_switch_tech", "text": "用 FFmpeg 把这段 MP3 转成无损 WAV 顺便裁掉前两秒静音", "terms": ["FFmpeg", "MP3", "WAV"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_032", "category": "code_switch_tech", "text": "把 KBertViTs 合成出来的唤醒词正样本混上 MUSAN 噪声再训", "terms": ["KBertViTs", "MUSAN"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_033", "category": "code_switch_tech", "text": "给这个 React 组件加上 debounce 避免每次输入都发请求", "terms": ["React", "debounce"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_034", "category": "code_switch_tech", "text": "检查一下 git status 确认没有把大的 checkpoint 文件加进暂存区", "terms": ["git status", "checkpoint"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_035", "category": "code_switch_tech", "text": "在 Linux 上用 systemd 把这个守护进程配成开机自启", "terms": ["Linux", "systemd"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_036", "category": "code_switch_tech", "text": "把 Rust 写的音频回调和 Node 侧的 IPC 通道压测十分钟", "terms": ["Rust", "Node", "IPC"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_037", "category": "code_switch_tech", "text": "看一下 DirectML 和 CoreML 在不同系统上的 provider 降级链", "terms": ["DirectML", "CoreML", "provider"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_038", "category": "code_switch_tech", "text": "帮我把这份 Markdown 表格里的 CER 和 WER 指标汇总成 JSON", "terms": ["Markdown", "CER", "WER", "JSON"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_039", "category": "code_switch_tech", "text": "把 WebRTC AEC3 的回声消除打开否则扬声器播放会触发打断", "terms": ["WebRTC", "AEC3"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_040", "category": "code_switch_tech", "text": "查一下 FireRedASR2 的开源协议是不是标准的 Apache 2.0", "terms": ["FireRedASR2", "Apache 2.0"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_041", "category": "code_switch_tech", "text": "把 Redis 缓存清掉重新跑一遍端到端 E2E 回归测试", "terms": ["Redis", "E2E"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_042", "category": "code_switch_tech", "text": "在 VS Code 里全局搜索一下 turn_generation 看哪些地方没重置", "terms": ["VS Code", "turn_generation"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_043", "category": "code_switch_tech", "text": "把 Whisper 的 80 维 Mel 滤波器导出成二进制 bin 文件给前端共用", "terms": ["Whisper", "Mel", "bin"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_044", "category": "code_switch_tech", "text": "帮我写一个 GitHub Actions 工作流每次 push 自动跑单测", "terms": ["GitHub Actions", "push"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_045", "category": "code_switch_tech", "text": "这个正则 regex 遇到全角标点就会漏匹配记得先做 NFKC 归一化", "terms": ["regex", "NFKC"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_046", "category": "code_switch_tech", "text": "把 SpecAugment 的时间掩码和频率掩码打开防止小数据集过拟合", "terms": ["SpecAugment"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_047", "category": "code_switch_tech", "text": "对比一下 Silero VAD v5 在安静环境和空调底噪下的检出率", "terms": ["Silero VAD"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_048", "category": "code_switch_tech", "text": "用 nginx 配一个反向代理把 HTTPS 证书顺便自动续签上", "terms": ["nginx", "HTTPS"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_049", "category": "code_switch_tech", "text": "把训练日志里的 loss 和 validation AUC 画成折线图发给我", "terms": ["loss", "validation", "AUC"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_050", "category": "code_switch_tech", "text": "注意把 test_vectors.json 的数值误差容限严格卡在 1e-4 以内", "terms": ["test_vectors.json", "1e-4"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_051", "category": "code_switch_tech", "text": "检查一下 package.json 里的 peerDependencies 有没有锁死版本", "terms": ["package.json", "peerDependencies"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_052", "category": "code_switch_tech", "text": "把 ASR 的 beam search 换成贪心 greedy decoding 看看提速多少", "terms": ["ASR", "beam search", "greedy decoding"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_053", "category": "code_switch_tech", "text": "帮我排查一下为什么这段 async await 代码在 Windows 退出时卡死", "terms": ["async", "await", "Windows"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_054", "category": "code_switch_tech", "text": "把 KVoice 和 KBertViTs 统一收口到同一个 runtime 入口管理", "terms": ["KVoice", "KBertViTs", "runtime"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_055", "category": "code_switch_tech", "text": "给这个 Python CLI 加上 --dry-run 参数先演练一遍别直接删文件", "terms": ["Python", "CLI", "--dry-run"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_056", "category": "code_switch_tech", "text": "把 Postgres 数据库的连接池上限调大否则高并发会报 timeout", "terms": ["Postgres", "timeout"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_057", "category": "code_switch_tech", "text": "查一下 OpenSLR 上的 AISHELL-1 和 AISHELL-3 确认都是 Apache 2.0", "terms": ["OpenSLR", "AISHELL-1", "AISHELL-3", "Apache 2.0"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_058", "category": "code_switch_tech", "text": "把 KWS 模型的误唤醒率 FAH 压到每小时零点五次以下", "terms": ["KWS", "FAH"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_059", "category": "code_switch_tech", "text": "用 git diff 看一下这次重构有没有不小心改动核心配置", "terms": ["git diff"], "kws_label": null, "notes": "中英混说"}
+{"id": "cs_060", "category": "code_switch_tech", "text": "把这段音频特征提取代码从 PyTorch 改成纯 NumPy 零依赖实现", "terms": ["PyTorch", "NumPy"], "kws_label": null, "notes": "中英混说"}
+{"id": "num_001", "category": "numbers_itn", "text": "把端口改成 127.0.0.1 的 7864 不要监听公网地址", "terms": ["127.0.0.1", "7864"], "kws_label": null, "notes": "IP 与端口"}
+{"id": "num_002", "category": "numbers_itn", "text": "这次发布的正式版本号定为 v0.2.1", "terms": ["v0.2.1"], "kws_label": null, "notes": "版本号"}
+{"id": "num_003", "category": "numbers_itn", "text": "把预算上限设在 3500 元超过这个数就发预警", "terms": ["3500"], "kws_label": null, "notes": "金额"}
+{"id": "num_004", "category": "numbers_itn", "text": "这个离线包压完之后只有 17.26 MB 非常轻巧", "terms": ["17.26", "MB"], "kws_label": null, "notes": "小数与单位"}
+{"id": "num_005", "category": "numbers_itn", "text": "我们目标把合成数据的比例严格控制在 15% 到 25% 之间", "terms": ["15%", "25%"], "kws_label": null, "notes": "百分比"}
+{"id": "num_006", "category": "numbers_itn", "text": "2026 年 12 月 23 日下午 3 点 45 分准时开始评审", "terms": ["2026", "12", "23", "3", "45"], "kws_label": null, "notes": "日期时间"}
+{"id": "num_007", "category": "numbers_itn", "text": "单线程 CPU 推理延迟控制在 200 到 300 毫秒以内", "terms": ["200", "300"], "kws_label": null, "notes": "时间范围"}
+{"id": "num_008", "category": "numbers_itn", "text": "请帮我核对订单编号 202612230089 的发货状态", "terms": ["202612230089"], "kws_label": null, "notes": "长数字串"}
+{"id": "num_009", "category": "numbers_itn", "text": "把采样率统一成 16000 赫兹每帧 320 个采样点", "terms": ["16000", "320"], "kws_label": null, "notes": "音频参数"}
+{"id": "num_010", "category": "numbers_itn", "text": "本月云端账单花了 128.5 美元比上个月降了 40%", "terms": ["128.5", "40%"], "kws_label": null, "notes": "货币与比例"}
+{"id": "num_011", "category": "numbers_itn", "text": "把超时时间从 60 秒调大到 180 秒防止大任务中断", "terms": ["60", "180"], "kws_label": null, "notes": "时长"}
+{"id": "num_012", "category": "numbers_itn", "text": "显存一共 16GB 现在占用了 11.4GB 还剩一点余量", "terms": ["16GB", "11.4GB"], "kws_label": null, "notes": "存储容量"}
+{"id": "num_013", "category": "numbers_itn", "text": "盲测集一共 463 对音频配对正确率达到了 81.6%", "terms": ["463", "81.6%"], "kws_label": null, "notes": "评测指标"}
+{"id": "num_014", "category": "numbers_itn", "text": "帮我把第 3 页到第 12 页的表格合并成一张汇总表", "terms": ["3", "12"], "kws_label": null, "notes": "页码"}
+{"id": "num_015", "category": "numbers_itn", "text": "学习率起步设成 1e-4 批量大小设成 32 跑 10 轮", "terms": ["1e-4", "32", "10"], "kws_label": null, "notes": "科学计数法与超参"}
+{"id": "num_016", "category": "numbers_itn", "text": "静音起评门槛不能低于 350 毫秒兜底上限是 1000 毫秒", "terms": ["350", "1000"], "kws_label": null, "notes": "阈值"}
+{"id": "num_017", "category": "numbers_itn", "text": "帮我拨打分机号 8092 找一下运维组的同事", "terms": ["8092"], "kws_label": null, "notes": "号码"}
+{"id": "num_018", "category": "numbers_itn", "text": "这个季度一共增长了 2.35 倍超出年初预期", "terms": ["2.35"], "kws_label": null, "notes": "倍数"}
+{"id": "num_019", "category": "numbers_itn", "text": "连续流式压测 30 分钟一共跑了 90000 步零报错", "terms": ["30", "90000"], "kws_label": null, "notes": "压测统计"}
+{"id": "num_020", "category": "numbers_itn", "text": "发票金额是人民币 4980 元含 6% 增值税", "terms": ["4980", "6%"], "kws_label": null, "notes": "财务数字"}
+{"id": "num_021", "category": "numbers_itn", "text": "把权重融合系数调成 0.65 加 0.35 阈值设 0.57", "terms": ["0.65", "0.35", "0.57"], "kws_label": null, "notes": "小数系数"}
+{"id": "num_022", "category": "numbers_itn", "text": "会议室在 18 楼 B 座 1805 房间别走错了", "terms": ["18", "1805"], "kws_label": null, "notes": "楼层房号"}
+{"id": "num_023", "category": "numbers_itn", "text": "C 盘目前还剩 407.5 GB 足够放下全部离线语料", "terms": ["407.5", "GB"], "kws_label": null, "notes": "磁盘容量"}
+{"id": "num_024", "category": "numbers_itn", "text": "这条音频时长 8.4 秒推理只花了 190 毫秒", "terms": ["8.4", "190"], "kws_label": null, "notes": "性能指标"}
+{"id": "num_025", "category": "numbers_itn", "text": "请把错误码 429 和 503 都加入自动指数退避重试", "terms": ["429", "503"], "kws_label": null, "notes": "HTTP 状态码"}
+{"id": "num_026", "category": "numbers_itn", "text": "明早 07:15 闹钟响起后顺便播报一下路况", "terms": ["07:15"], "kws_label": null, "notes": "时刻"}
+{"id": "num_027", "category": "numbers_itn", "text": "从 50000 小时语料里随机抽取 1500 小时就够用了", "terms": ["50000", "1500"], "kws_label": null, "notes": "大数"}
+{"id": "num_028", "category": "numbers_itn", "text": "把字号调成 14 号行距设为 1.5 倍看着更舒服", "terms": ["14", "1.5"], "kws_label": null, "notes": "排版数字"}
+{"id": "num_029", "category": "numbers_itn", "text": "信噪比在 10 到 20 dB 的环境下唤醒率要大于 95%", "terms": ["10", "20", "dB", "95%"], "kws_label": null, "notes": "声学指标"}
+{"id": "num_030", "category": "numbers_itn", "text": "这台机器是 2025 款配置 64 GB 内存和 2 TB 固态硬盘", "terms": ["2025", "64", "GB", "2", "TB"], "kws_label": null, "notes": "硬件配置"}
+{"id": "num_031", "category": "numbers_itn", "text": "从零下 5 度升到零上 12 度今天温差真大", "terms": ["5", "12"], "kws_label": null, "notes": "正负温度"}
+{"id": "num_032", "category": "numbers_itn", "text": "帮我把每页条数从 20 改成 100 方便一屏看完", "terms": ["20", "100"], "kws_label": null, "notes": "分页数字"}
+{"id": "num_033", "category": "numbers_itn", "text": "OpenSLR 33 和 93 是 Apache 2.0 而 111 是 CC-BY-SA 4.0", "terms": ["OpenSLR", "33", "93", "111"], "kws_label": null, "notes": "编号对照"}
+{"id": "num_034", "category": "numbers_itn", "text": "一共 240 条评测剧本分成 6 个类别分批录制", "terms": ["240", "6"], "kws_label": null, "notes": "统计数字"}
+{"id": "num_035", "category": "numbers_itn", "text": "把 Python 升级到 3.12.13 Node 保持在 22.23.1", "terms": ["Python", "3.12.13", "Node", "22.23.1"], "kws_label": null, "notes": "多段版本号"}
+{"id": "pr_001", "category": "pause_repair", "text": "帮我打开那个叫什么来着哦对叫项目周报的表格", "terms": [], "kws_label": null, "notes": "句中自然思考停顿约 400ms"}
+{"id": "pr_002", "category": "pause_repair", "text": "把明天的会议改到下午两点不对改到下午三点半", "terms": [], "kws_label": null, "notes": "中途改口"}
+{"id": "pr_003", "category": "pause_repair", "text": "发消息给小王说今天晚点过去算了还是先别发了", "terms": [], "kws_label": null, "notes": "临时反悔取消"}
+{"id": "pr_004", "category": "pause_repair", "text": "先帮我查一下磁盘空间然后再把缓存目录清掉", "terms": [], "kws_label": null, "notes": "连续双指令（间隔约 500ms）"}
+{"id": "pr_005", "category": "pause_repair", "text": "我觉得这个模型嗯怎么说呢体积还是稍微大了一点", "terms": [], "kws_label": null, "notes": "犹豫填充词"}
+{"id": "pr_006", "category": "pause_repair", "text": "把文件保存到桌面不是桌面保存到文档目录里", "terms": [], "kws_label": null, "notes": "立刻自我纠正"}
+{"id": "pr_007", "category": "pause_repair", "text": "帮我跑一下单元测试如果全部通过就直接打包", "terms": [], "kws_label": null, "notes": "条件复句中间轻停顿"}
+{"id": "pr_008", "category": "pause_repair", "text": "打开浏览器然后帮我搜一下最新的显卡驱动", "terms": [], "kws_label": null, "notes": "双动作指令"}
+{"id": "pr_009", "category": "pause_repair", "text": "这个参数设成零点五吧等等保险起见设成零点五七", "terms": [], "kws_label": null, "notes": "停顿修改数值"}
+{"id": "pr_010", "category": "pause_repair", "text": "帮我看看今天有哪些邮件重点关注客户发过来的", "terms": [], "kws_label": null, "notes": "后半句补充限定"}
+{"id": "pr_011", "category": "pause_repair", "text": "那个接口文档我放哪儿了你帮我全局搜一下", "terms": [], "kws_label": null, "notes": "自言自语转指令"}
+{"id": "pr_012", "category": "pause_repair", "text": "把音乐关掉然后帮我设一个四十分钟的番茄钟", "terms": [], "kws_label": null, "notes": "连续双指令"}
+{"id": "pr_013", "category": "pause_repair", "text": "明天上午我想想九点到十一点应该都有空", "terms": [], "kws_label": null, "notes": "句中思考停顿"}
+{"id": "pr_014", "category": "pause_repair", "text": "帮我导出成 PDF 不对导出成 Markdown 格式就行", "terms": ["PDF", "Markdown"], "kws_label": null, "notes": "格式改口"}
+{"id": "pr_015", "category": "pause_repair", "text": "先别急着提交代码我再看一眼那个配置文件", "terms": [], "kws_label": null, "notes": "口语自然停顿"}
+{"id": "pr_016", "category": "pause_repair", "text": "给我读一下第一段算了直接把整篇总结成三点吧", "terms": [], "kws_label": null, "notes": "切换意图"}
+{"id": "pr_017", "category": "pause_repair", "text": "把分支切到 dev 不是切到 feature 那个新分支", "terms": ["dev", "feature"], "kws_label": null, "notes": "中英混说改口"}
+{"id": "pr_018", "category": "pause_repair", "text": "帮我查一下周五的高铁票要下午出发的二等座", "terms": [], "kws_label": null, "notes": "补充条件"}
+{"id": "pr_019", "category": "pause_repair", "text": "嗯这个报错我之前好像见过你先翻一下历史记录", "terms": [], "kws_label": null, "notes": "开头语气词"}
+{"id": "pr_020", "category": "pause_repair", "text": "把屏幕亮度调到六十顺便把音量也调低一点", "terms": [], "kws_label": null, "notes": "连续双指令"}
+{"id": "pr_021", "category": "pause_repair", "text": "提醒我给张总不对是给李经理回一下报价单", "terms": [], "kws_label": null, "notes": "人名改口"}
+{"id": "pr_022", "category": "pause_repair", "text": "如果本地模型没启动就报错提示千万别自动连云端", "terms": [], "kws_label": null, "notes": "主从句停顿"}
+{"id": "pr_023", "category": "pause_repair", "text": "先暂停播放然后把刚才那句话记到备忘录里", "terms": [], "kws_label": null, "notes": "双指令"}
+{"id": "pr_024", "category": "pause_repair", "text": "这个方案听起来还行不过我们得先做个小实验验证", "terms": [], "kws_label": null, "notes": "转折停顿"}
+{"id": "pr_025", "category": "pause_repair", "text": "帮我把字体放大两号嗯还是再放大一号吧", "terms": [], "kws_label": null, "notes": "边看边补"}
+{"id": "pr_026", "category": "pause_repair", "text": "把今天的代码改动写个 PR 描述重点写清楚风险点", "terms": ["PR"], "kws_label": null, "notes": "补充重点"}
+{"id": "pr_027", "category": "pause_repair", "text": "让财务助手只看本月数据别去动去年的旧账本", "terms": [], "kws_label": null, "notes": "正向加反向约束"}
+{"id": "pr_028", "category": "pause_repair", "text": "等等我先把耳机戴上然后再继续测语音打断", "terms": [], "kws_label": null, "notes": "前置停顿"}
+{"id": "pr_029", "category": "pause_repair", "text": "查一下周三的天气还有顺便看看周末适不适合出门", "terms": [], "kws_label": null, "notes": "并列双问"}
+{"id": "pr_030", "category": "pause_repair", "text": "帮我打开终端然后切到 KVoice 那个仓库目录", "terms": ["KVoice"], "kws_label": null, "notes": "双步骤"}
+{"id": "pr_031", "category": "pause_repair", "text": "这个延迟太高了我想想能不能把批处理关掉试试", "terms": [], "kws_label": null, "notes": "句中思考"}
+{"id": "pr_032", "category": "pause_repair", "text": "把通知静音一小时不对静音到今天晚上六点", "terms": [], "kws_label": null, "notes": "时间改口"}
+{"id": "pr_033", "category": "pause_repair", "text": "先别关机等这个后台训练任务跑完再自动休眠", "terms": [], "kws_label": null, "notes": "口语自然停顿"}
+{"id": "pr_034", "category": "pause_repair", "text": "帮我把这段英文翻成中文要口语化一点别太生硬", "terms": [], "kws_label": null, "notes": "后置风格要求"}
+{"id": "pr_035", "category": "pause_repair", "text": "就先这样吧对了明天早上记得提醒我录评测音频", "terms": [], "kws_label": null, "notes": "收尾突袭追加"}
+{"id": "kws_001", "category": "kws_wake", "text": "Hey KBot", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：标准语速"}
+{"id": "kws_002", "category": "kws_wake", "text": "Hey KBot", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：偏快语速"}
+{"id": "kws_003", "category": "kws_wake", "text": "Hey KBot", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：轻声低音量"}
+{"id": "kws_004", "category": "kws_wake", "text": "Hey KBot", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：稍远距约一米"}
+{"id": "kws_005", "category": "kws_wake", "text": "Hey KBot 帮我看看今天日程", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：唤醒词连读指令"}
+{"id": "kws_006", "category": "kws_wake", "text": "Hey KBot 打开终端", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：唤醒词连读短指令"}
+{"id": "kws_007", "category": "kws_wake", "text": "Hey KBot 先停一下", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：打断场景"}
+{"id": "kws_008", "category": "kws_wake", "text": "Hey KBot 现在几点了", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：日常提问"}
+{"id": "kws_009", "category": "kws_wake", "text": "Hey KBot 帮我跑一下 pytest", "terms": ["Hey KBot", "pytest"], "kws_label": "positive", "notes": "正例：带英文术语"}
+{"id": "kws_010", "category": "kws_wake", "text": "Hey KBot 把音量调小一点", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：控制指令"}
+{"id": "kws_011", "category": "kws_wake", "text": "Hey KBot 记一条待办", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：备忘指令"}
+{"id": "kws_012", "category": "kws_wake", "text": "Hey KBot 明天天气怎么样", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：轻松口吻"}
+{"id": "kws_013", "category": "kws_wake", "text": "Hey KBot 帮我总结这封邮件", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：带轻微键盘声"}
+{"id": "kws_014", "category": "kws_wake", "text": "Hey KBot 切换到浅色模式", "terms": ["Hey KBot"], "kws_label": "positive", "notes": "正例：连读"}
+{"id": "kws_015", "category": "kws_wake", "text": "Hey KBot 检查一下 git status", "terms": ["Hey KBot", "git status"], "kws_label": "positive", "notes": "正例：开发者指令"}
+{"id": "kws_016", "category": "kws_wake", "text": "Hey Robot 今天状态不错", "terms": ["Robot"], "kws_label": "hard_negative", "notes": "近音负例：不得误唤醒"}
+{"id": "kws_017", "category": "kws_wake", "text": "我最近挺喜欢听 K-Pop 音乐的", "terms": ["K-Pop"], "kws_label": "hard_negative", "notes": "近音负例：不得误唤醒"}
+{"id": "kws_018", "category": "kws_wake", "text": "晚上八点准时开播别迟到了", "terms": [], "kws_label": "hard_negative", "notes": "近音负例：开播"}
+{"id": "kws_019", "category": "kws_wake", "text": "Hey keyboard 怎么突然没反应了", "terms": ["keyboard"], "kws_label": "hard_negative", "notes": "近音负例：keyboard"}
+{"id": "kws_020", "category": "kws_wake", "text": "帮我给博哥发一份项目进度表", "terms": [], "kws_label": "hard_negative", "notes": "近音负例：给博"}
+{"id": "kws_021", "category": "kws_wake", "text": "Hey Siri 看看明天有没有雨", "terms": ["Siri"], "kws_label": "hard_negative", "notes": "其他助手唤醒词负例"}
+{"id": "kws_022", "category": "kws_wake", "text": "OK Google 打开客厅的灯", "terms": ["Google"], "kws_label": "hard_negative", "notes": "其他助手唤醒词负例"}
+{"id": "kws_023", "category": "kws_wake", "text": "这个 keynote 幻灯片做得真漂亮", "terms": ["keynote"], "kws_label": "hard_negative", "notes": "近音负例：keynote"}
+{"id": "kws_024", "category": "kws_wake", "text": "刚才黑客马拉松的演示太精彩了", "terms": [], "kws_label": "hard_negative", "notes": "近音负例：黑客"}
+{"id": "kws_025", "category": "kws_wake", "text": "A bot cannot decide without user approval", "terms": ["bot"], "kws_label": "hard_negative", "notes": "近音负例：A bot"}
+{"id": "kws_026", "category": "kws_wake", "text": "把 cable 插紧一点屏幕一直在闪", "terms": ["cable"], "kws_label": "hard_negative", "notes": "近音负例：cable"}
+{"id": "kws_027", "category": "kws_wake", "text": "嘿快报一下今天的测试结果", "terms": [], "kws_label": "hard_negative", "notes": "近音负例：嘿快报"}
+{"id": "kws_028", "category": "kws_wake", "text": "我们买了一块新的开发板做实验", "terms": [], "kws_label": "hard_negative", "notes": "近音负例：开发板"}
+{"id": "kws_029", "category": "kws_wake", "text": "Hey Bob 你等会儿有空聊五分钟吗", "terms": ["Bob"], "kws_label": "hard_negative", "notes": "近音负例：Hey Bob"}
+{"id": "kws_030", "category": "kws_wake", "text": "把 KVoice 和 KBertViTs 的文档都归档好", "terms": ["KVoice", "KBertViTs"], "kws_label": "hard_negative", "notes": "近音负例：KVoice/KBertViTs 不应误唤醒"}
+{"id": "ns_001", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "纯安静房间底噪 3 秒（不说话）"}
+{"id": "ns_002", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "纯安静房间底噪 5 秒（不说话）"}
+{"id": "ns_003", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "快速敲击键盘 3 秒（不说话）"}
+{"id": "ns_004", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "慢速间歇敲击键盘 4 秒（不说话）"}
+{"id": "ns_005", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "连续敲击空格与回车键 3 秒"}
+{"id": "ns_006", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "频繁点击鼠标左右键与滚轮 3 秒"}
+{"id": "ns_007", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "笔记本/主机风扇或空调持续底噪 4 秒"}
+{"id": "ns_008", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "轻咳一声后保持安静 3 秒"}
+{"id": "ns_009", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "清嗓子后保持安静 3 秒"}
+{"id": "ns_010", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "深呼吸/轻叹气 3 秒"}
+{"id": "ns_011", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "翻书或纸张摩擦声 3 秒"}
+{"id": "ns_012", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "放下水杯或敲击桌面两下 3 秒"}
+{"id": "ns_013", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "挪动椅子或身体摩擦声 3 秒"}
+{"id": "ns_014", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "开关门或远处脚步声 3 秒"}
+{"id": "ns_015", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "轻敲麦克风支架或触碰线材 3 秒"}
+{"id": "ns_016", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "手机通知提示音或轻震动 3 秒"}
+{"id": "ns_017", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "键盘 + 鼠标混合办公操作 5 秒"}
+{"id": "ns_018", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "纯静音 2 秒（极短切片反事实）"}
+{"id": "ns_019", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "纯静音 8 秒（长窗口反事实）"}
+{"id": "ns_020", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "低音量轻音乐外放（无歌词）4 秒"}
+{"id": "ns_021", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "窗外环境车流或风声 4 秒"}
+{"id": "ns_022", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "拉链/整理背包杂音 3 秒"}
+{"id": "ns_023", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "喝水吞咽与放杯声 3 秒"}
+{"id": "ns_024", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "轻哼无词旋律 3 秒"}
+{"id": "ns_025", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "拍手两下后静音 3 秒"}
+{"id": "ns_026", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "连续按方向键或快捷键 4 秒"}
+{"id": "ns_027", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "摘戴耳机摩擦声 3 秒"}
+{"id": "ns_028", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "打开关闭笔记本盖子/机械咔哒声 3 秒"}
+{"id": "ns_029", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "安静房间底噪加轻微键盘单敲 4 秒"}
+{"id": "ns_030", "category": "noise_silence", "text": "", "terms": [], "kws_label": "background", "notes": "纯安静环境 4 秒（收尾基线）"}

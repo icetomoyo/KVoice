@@ -1,0 +1,235 @@
+{
+  "policy_version": "1.0.0",
+  "updated_at": "2026-12-23",
+  "allowed_licenses": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC-BY-4.0",
+    "CC0-1.0",
+    "MPL-2.0",
+    "Unlicense",
+    "ISC",
+    "Self-Authored-Commercial"
+  ],
+  "forbidden_license_keywords": [
+    "SA",
+    "NC",
+    "ND",
+    "GPL",
+    "AGPL",
+    "NonCommercial",
+    "ShareAlike",
+    "Academic-Only",
+    "MODEL_LICENSE",
+    "Community-NonCommercial"
+  ],
+  "approved_sources": {
+    "aishell1_slr33": {
+      "name": "AISHELL-1 (OpenSLR 33)",
+      "kind": "dataset",
+      "license": "Apache-2.0",
+      "url": "https://www.openslr.org/33/",
+      "snapshot_file": "aishell1_slr33.LICENSE.txt"
+    },
+    "aishell3_slr93": {
+      "name": "AISHELL-3 (OpenSLR 93)",
+      "kind": "dataset",
+      "license": "Apache-2.0",
+      "url": "https://www.openslr.org/93/",
+      "snapshot_file": "aishell3_slr93.LICENSE.txt"
+    },
+    "thchs30_slr18": {
+      "name": "THCHS-30 (OpenSLR 18)",
+      "kind": "dataset",
+      "license": "Apache-2.0",
+      "url": "https://www.openslr.org/18/",
+      "snapshot_file": "thchs30_slr18.LICENSE.txt"
+    },
+    "common_voice_zh": {
+      "name": "Mozilla Common Voice zh-CN / zh-HK",
+      "kind": "dataset",
+      "license": "CC0-1.0",
+      "url": "https://commonvoice.mozilla.org/",
+      "snapshot_file": "common_voice_zh.LICENSE.txt"
+    },
+    "common_voice_en": {
+      "name": "Mozilla Common Voice en",
+      "kind": "dataset",
+      "license": "CC0-1.0",
+      "url": "https://commonvoice.mozilla.org/",
+      "snapshot_file": "common_voice_en.LICENSE.txt"
+    },
+    "librispeech_slr12": {
+      "name": "LibriSpeech (OpenSLR 12)",
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "url": "https://www.openslr.org/12/",
+      "snapshot_file": "librispeech_slr12.LICENSE.txt"
+    },
+    "libriheavy": {
+      "name": "LibriHeavy",
+      "kind": "dataset",
+      "license": "Apache-2.0",
+      "url": "https://huggingface.co/datasets/pkufool/libriheavy",
+      "snapshot_file": "libriheavy.LICENSE.txt"
+    },
+    "musan_slr17": {
+      "name": "MUSAN (OpenSLR 17)",
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "url": "https://www.openslr.org/17/",
+      "snapshot_file": "musan_slr17.LICENSE.txt"
+    },
+    "rirs_noises_slr28": {
+      "name": "RIRS_NOISES (OpenSLR 28)",
+      "kind": "dataset",
+      "license": "Apache-2.0",
+      "url": "https://www.openslr.org/28/",
+      "snapshot_file": "rirs_noises_slr28.LICENSE.txt"
+    },
+    "google_speech_commands_v2": {
+      "name": "Google Speech Commands v0.02 (35 keywords + background noise)",
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "url": "https://huggingface.co/datasets/google/speech_commands",
+      "snapshot_file": "google_speech_commands_v2.LICENSE.txt"
+    },
+    "google_fleurs": {
+      "name": "Google FLEURS (cmn_hans_cn / en_us multi-speaker eval)",
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "url": "https://huggingface.co/datasets/google/fleurs",
+      "snapshot_file": "google_fleurs.LICENSE.txt"
+    },
+    "ami_ihm": {
+      "name": "AMI Meeting Corpus (IHM)",
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "url": "https://groups.inf.ed.ac.uk/ami/corpus/",
+      "snapshot_file": "ami_ihm.LICENSE.txt"
+    },
+    "smart_turn_v32_train": {
+      "name": "pipecat-ai/smart-turn-data-v3.2-train",
+      "kind": "dataset",
+      "license": "CC-BY-4.0",
+      "url": "https://huggingface.co/datasets/pipecat-ai/smart-turn-data-v3.2-train",
+      "snapshot_file": "smart_turn_v32_train.LICENSE.txt"
+    },
+    "silero_vad_v5": {
+      "name": "snakers4/silero-vad v5",
+      "kind": "model",
+      "license": "MIT",
+      "url": "https://github.com/snakers4/silero-vad",
+      "snapshot_file": "silero_vad_v5.LICENSE.txt"
+    },
+    "whisper_family": {
+      "name": "openai/whisper (tiny / small / large-v3-turbo)",
+      "kind": "model",
+      "license": "MIT",
+      "url": "https://github.com/openai/whisper",
+      "snapshot_file": "whisper_family.LICENSE.txt"
+    },
+    "qwen3_asr": {
+      "name": "Qwen/Qwen3-ASR (0.6B / 1.7B)",
+      "kind": "teacher",
+      "license": "Apache-2.0",
+      "url": "https://github.com/QwenLM/Qwen3-ASR",
+      "snapshot_file": "qwen3_asr.LICENSE.txt"
+    },
+    "firered_asr2": {
+      "name": "FireRedTeam/FireRedASR2 (AED / LLM)",
+      "kind": "teacher",
+      "license": "Apache-2.0",
+      "url": "https://github.com/FireRedTeam/FireRedASR",
+      "snapshot_file": "firered_asr2.LICENSE.txt"
+    },
+    "kbertvits_synth": {
+      "name": "KBertViTs Clean-Room Synthetic TTS",
+      "kind": "synthetic_generator",
+      "license": "MPL-2.0",
+      "url": "local://KBertViTs",
+      "snapshot_file": "kbertvits_synth.LICENSE.txt"
+    },
+    "kbot_self_recorded": {
+      "name": "KBot Self-Recorded Nearfield Audio (Authorized)",
+      "kind": "dataset",
+      "license": "Self-Authored-Commercial",
+      "url": "local://eval/kbot-nearfield-bench",
+      "snapshot_file": "kbot_self_recorded.LICENSE.txt"
+    }
+  },
+  "blocked_sources": {
+    "aishell4_slr111": {
+      "name": "AISHELL-4 (OpenSLR 111)",
+      "license": "CC-BY-SA-4.0",
+      "reason": "ShareAlike copyleft risk (violates Zero-SA)"
+    },
+    "aishell2": {
+      "name": "AISHELL-2",
+      "license": "Academic-Only",
+      "reason": "Commercial use prohibited without paid authorization"
+    },
+    "wenetspeech": {
+      "name": "WenetSpeech / WenetSpeech4TTS",
+      "license": "NonCommercial",
+      "reason": "Non-commercial restriction and unclear underlying audio copyrights"
+    },
+    "kespeech": {
+      "name": "KeSpeech",
+      "license": "NonCommercial",
+      "reason": "Explicitly prohibits commercial use and redistribution"
+    },
+    "emilia_raw": {
+      "name": "Emilia (101k h)",
+      "license": "CC-BY-NC-4.0",
+      "reason": "Non-commercial restriction"
+    },
+    "st_cmds_slr38": {
+      "name": "ST-CMDS (OpenSLR 38)",
+      "license": "CC-BY-NC-ND-4.0",
+      "reason": "Non-commercial and NoDerivatives"
+    },
+    "primewords_slr47": {
+      "name": "Primewords (OpenSLR 47)",
+      "license": "CC-BY-NC-ND-4.0",
+      "reason": "Non-commercial and NoDerivatives"
+    },
+    "aidatatang_slr62": {
+      "name": "Aidatatang_200zh (OpenSLR 62)",
+      "license": "CC-BY-NC-ND-4.0",
+      "reason": "Non-commercial, NoDerivatives, and retracted by data owner"
+    },
+    "magicdata_slr68": {
+      "name": "MagicData (OpenSLR 68)",
+      "license": "CC-BY-NC-ND-4.0",
+      "reason": "Non-commercial and NoDerivatives"
+    },
+    "ascend_sa": {
+      "name": "CAiRE/ASCEND",
+      "license": "CC-BY-SA-4.0",
+      "reason": "ShareAlike (offline zero-shot evaluation only, never training)"
+    },
+    "moonshine_zh": {
+      "name": "Moonshine Chinese Multilingual Weights",
+      "license": "Community-NonCommercial",
+      "reason": "Non-commercial community license for Mandarin weights"
+    },
+    "sensevoice_weights": {
+      "name": "FunAudioLLM/SenseVoiceSmall Weights",
+      "license": "MODEL_LICENSE",
+      "reason": "Non-standard custom MODEL_LICENSE excluded by strict OSI policy"
+    }
+  },
+  "audit_items": [
+    {
+      "id": "AUDIT-001",
+      "opened_at": "2026-12-23",
+      "target": "kvoice-turn-hybrid v0.2.1",
+      "source_id": "aishell4_slr111",
+      "status": "open",
+      "summary": "NOTICE previously listed AISHELL-4 (OpenSLR 111) as Apache-2.0, while OpenSLR 111 / HF list CC-BY-SA-4.0. Verify archived download license and plan v0.2.2 strict Zero-SA retrain without AISHELL-4."
+    }
+  ]
+}

@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Construct initial KVoice-ASR-Nano checkpoint from Apache-2.0 Qwen/Qwen3-ASR-0.6B-hf.
+
+Performs two mathematically clean, lossless-structure surgeries:
+1. BPE-closure ZH/EN vocabulary pruning (151,936 -> ~16,384 tokens):
+   - Preserves all 256 byte-level base tokens (guarantees zero <unk> on any UTF-8 text)
+   - Preserves all 62 added/special tokens (`<|im_start|>`, `<|audio_pad|>`, `<asr_text>`, etc.)
+   - Keeps high-priority ZH (CJK ideographs & common 2-char words) + EN/ASCII/digit/punct BPE tokens
+   - Computes transitive closure over the BPE merge tree so every kept merge `(a, b) -> ab`
+     has valid parents `a` and `b` in the pruned vocabulary
+   - Saves `kept_old_ids.json` enabling EXACT token-aligned KL-divergence logit distillation from
+     the full 151k-vocab teacher!
+2. Decoder depth pruning (28 -> `keep_decoder_layers`, default 6) with optional encoder pruning:
+   - Uniformly keeps first & last decoder layers and re-indexes `self_attn.layer_idx = 0..K-1`
+     for clean KV-cache generation and ONNX export.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import re
+import shutil
+from pathlib import Path
+from typing import Any
+
+import torch
+from huggingface_hub import hf_hub_download
+from transformers import AutoConfig, AutoProcessor, Qwen3ASRForConditionalGeneration
+
+ASR_DIR = Path(__file__).resolve().parent
+
+# Pure ZH / EN / ASCII / common Chinese punctuation allowed in pruned vocabulary
+_PURE_ASCII_EN_RE = re.compile(r"^[\x20-\x7e\t\r\n]+$")
+_PURE_ZH_RE = re.compile(r"^[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef]+$")
+_MIXED_ZH_EN_RE = re.compile(
+    r"^[\x20-\x7e\t\r\n\u2000-\u206f\u3000-\u303f\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]+$"
+)
+_CJK_ONLY_RE = re.compile(r"^[\u4e00-\u9fff]+$")
+
+# Essential chat-template & ASR prompt strings whose tokens must stay intact
+MANDATORY_PROMPT_STRINGS = [
+    "system",
+    "user",
+    "assistant",
+    "language",
+    "Chinese",
+    "English",
+    "None",
+    "language Chinese",
+    "language English",
+    "language None",
+    "\n",
+    "\n\n",
+]
+
+
+def _bytes_to_unicode() -> dict[int, str]:
+    """Standard GPT-2 / Qwen byte-level BPE byte-to-unicode table."""
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, [chr(c) for c in cs]))
+
+
+_UNICODE_TO_BYTES = {v: k for k, v in _bytes_to_unicode().items()}
+
+
+def decode_bpe_token(tok_str: str) -> str | None:
+    """Decode a byte-level BPE token string to UTF-8 text; returns None if partial UTF-8 sequence."""
+    try:
+        raw = bytes(_UNICODE_TO_BYTES[ch] for ch in tok_str)
+        return raw.decode("utf-8", errors="strict")
+    except (KeyError, UnicodeDecodeError):
+        return None
+
+
+def select_uniform_indices(total: int, keep: int) -> list[int]:
+    if keep >= total:
+        return list(range(total))
+    if keep <= 1:
+        return [0]
+    raw = [round(i * (total - 1) / (keep - 1)) for i in range(keep)]
+    out: list[int] = []
+    seen: set[int] = set()
+    for x in raw:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+
+def build_pruned_bpe_vocab(
+    tokenizer_json: dict[str, Any],
+    base_tokenizer: Any,
+    *,
+    target_vocab_size: int = 16384,
+) -> tuple[dict[str, Any], list[int], dict[int, int]]:
+    """Build a BPE-closure-valid pruned `tokenizer.json` and exact `kept_old_ids` mapping.
+
+    Returns:
+        (new_tokenizer_json, kept_old_ids, old_to_new_id)
+    """
+    vocab: dict[str, int] = tokenizer_json["model"]["vocab"]
+    merges: list[list[str]] = tokenizer_json["model"]["merges"]
+    added_tokens: list[dict[str, Any]] = tokenizer_json.get("added_tokens", [])
+
+    id_to_tok = {tid: tok for tok, tid in vocab.items()}
+
+    # Build merge parent lookup: merged_tok -> (left, right)
+    parents: dict[str, tuple[str, str]] = {}
+    for pair in merges:
+        a, b = (pair[0], pair[1]) if isinstance(pair, list) else pair.split(" ", 1)
+        merged = a + b
+        if merged not in parents:
+            parents[merged] = (a, b)
+
+    # 1. Mandatory base tokens: all 256 byte-level tokens (IDs 0..255) + prompt tokens
+    kept_base: set[str] = set()
+    for tid in range(256):
+        if tid in id_to_tok:
+            kept_base.add(id_to_tok[tid])
+
+    def add_with_closure(tok: str) -> None:
+        stack = [tok]
+        while stack:
+            cur = stack.pop()
+            if cur in kept_base or cur not in vocab:
+                continue
+            kept_base.add(cur)
+            p = parents.get(cur)
+            if p is not None:
+                stack.append(p[0])
+                stack.append(p[1])
+
+    for prompt_str in MANDATORY_PROMPT_STRINGS:
+        for tid in base_tokenizer.encode(prompt_str, add_special_tokens=False):
+            if tid in id_to_tok:
+                add_with_closure(id_to_tok[tid])
+
+    # Reserve slots for added_tokens (62 tokens) + optional timestamp token padding
+    n_added = len(added_tokens)
+    # Budget for regular BPE vocab tokens so total fits cleanly inside target_vocab_size
+    max_regular_tokens = target_vocab_size - n_added - 2
+
+    # 2. Prioritize pure ZH & EN tokens by tier, preserving natural BPE merge rank (lower tid = higher frequency!)
+    # Tier 1: All single-character CJK ideographs & Chinese punctuation (crucial for zero-OOV Mandarin!)
+    # Tier 2: Common English/ASCII words & subwords (lower BPE IDs = highest frequency)
+    # Tier 3: Common 2-char Chinese words & remaining mixed ZH/EN tokens
+    tier1_zh_single: list[str] = []
+    tier2_en_and_zh2: list[str] = []
+    tier3_extra_zhen: list[str] = []
+
+    for tid in range(256, len(vocab)):
+        tok = id_to_tok.get(tid)
+        if tok is None or tok in kept_base:
+            continue
+        decoded = decode_bpe_token(tok)
+        if decoded is None:
+            # Partial multi-byte UTF-8 intermediate (pulled automatically via closure when needed!)
+            continue
+        if _CJK_ONLY_RE.match(decoded) and len(decoded) == 1:
+            tier1_zh_single.append(tok)
+        elif _PURE_ZH_RE.match(decoded) and len(decoded) <= 2:
+            tier2_en_and_zh2.append(tok)
+        elif _PURE_ASCII_EN_RE.match(decoded) and len(decoded.strip()) <= 16:
+            # Filter out long code/whitespace junk; keep clean English words, subwords, digits, punct
+            stripped = decoded.strip()
+            if stripped and (stripped.isalnum() or len(stripped) <= 3):
+                tier2_en_and_zh2.append(tok)
+        elif _MIXED_ZH_EN_RE.match(decoded) and len(decoded) <= 4:
+            tier3_extra_zhen.append(tok)
+
+    def try_add_with_closure(tok: str) -> bool:
+        # Compute closure delta first so we never exceed max_regular_tokens
+        needed: list[str] = []
+        seen_local: set[str] = set()
+        stack = [tok]
+        while stack:
+            cur = stack.pop()
+            if cur in kept_base or cur in seen_local or cur not in vocab:
+                continue
+            seen_local.add(cur)
+            needed.append(cur)
+            p = parents.get(cur)
+            if p is not None:
+                stack.append(p[0])
+                stack.append(p[1])
+        if len(kept_base) + len(needed) > max_regular_tokens:
+            return False
+        kept_base.update(needed)
+        return True
+
+    # First ensure all single-char CJK ideographs are kept (typically ~4,000-5,500 chars)
+    for tok in tier1_zh_single:
+        try_add_with_closure(tok)
+
+    # Next fill remaining budget in original BPE frequency order (interleaving EN words & 2-char ZH!)
+    tier2_sorted = sorted(tier2_en_and_zh2, key=lambda t: vocab[t])
+    for tok in tier2_sorted:
+        if len(kept_base) >= max_regular_tokens:
+            break
+        try_add_with_closure(tok)
+
+    if len(kept_base) < max_regular_tokens:
+        tier3_sorted = sorted(tier3_extra_zhen, key=lambda t: vocab[t])
+        for tok in tier3_sorted:
+            if len(kept_base) >= max_regular_tokens:
+                break
+            try_add_with_closure(tok)
+
+    # 3. Assign contiguous new IDs preserving original relative order
+    regular_old_sorted = sorted(kept_base, key=lambda t: vocab[t])
+    new_vocab: dict[str, int] = {}
+    kept_old_ids: list[int] = []
+    old_to_new: dict[int, int] = {}
+
+    for new_id, tok in enumerate(regular_old_sorted):
+        old_id = vocab[tok]
+        new_vocab[tok] = new_id
+        kept_old_ids.append(old_id)
+        old_to_new[old_id] = new_id
+
+    # Keep only valid merges where a, b, and a+b are all present in new_vocab
+    new_merges: list[list[str]] = []
+    for pair in merges:
+        a, b = (pair[0], pair[1]) if isinstance(pair, list) else pair.split(" ", 1)
+        if a in new_vocab and b in new_vocab and (a + b) in new_vocab:
+            new_merges.append([a, b])
+
+    # 4. Append all added/special tokens with contiguous new IDs
+    new_added_tokens: list[dict[str, Any]] = []
+    next_id = len(kept_old_ids)
+    for entry in sorted(added_tokens, key=lambda x: x["id"]):
+        old_id = int(entry["id"])
+        new_entry = copy.deepcopy(entry)
+        new_entry["id"] = next_id
+        new_added_tokens.append(new_entry)
+        kept_old_ids.append(old_id)
+        old_to_new[old_id] = next_id
+        next_id += 1
+
+    new_tj = copy.deepcopy(tokenizer_json)
+    new_tj["model"]["vocab"] = new_vocab
+    new_tj["model"]["merges"] = new_merges
+    new_tj["added_tokens"] = new_added_tokens
+
+    return new_tj, kept_old_ids, old_to_new
+
+
+def _remap_id_field(val: Any, old_to_new: dict[int, int], fallback_id: int) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, list):
+        return [old_to_new.get(int(x), fallback_id) for x in val]
+    return old_to_new.get(int(val), fallback_id)
+
+
+def prune_qwen3_asr_to_nano(
+    source_model_id: str,
+    out_dir: Path,
+    *,
+    keep_decoder_layers: int = 6,
+    keep_encoder_layers: int | None = None,
+    target_vocab_size: int = 16384,
+) -> dict[str, Any]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[prune] Loading {source_model_id}...", flush=True)
+    processor = AutoProcessor.from_pretrained(source_model_id)
+    model = Qwen3ASRForConditionalGeneration.from_pretrained(source_model_id, dtype=torch.bfloat16)
+    cfg = model.config
+
+    # 1. Build BPE-closure pruned tokenizer.json
+    tj_path = Path(hf_hub_download(source_model_id, "tokenizer.json"))
+    orig_tj = json.loads(tj_path.read_text(encoding="utf-8"))
+    new_tj, kept_old_ids, old_to_new = build_pruned_bpe_vocab(
+        orig_tj, processor.tokenizer, target_vocab_size=target_vocab_size
+    )
+
+    # Pad final embedding rows to multiple of 64 for clean hardware alignment
+    actual_token_count = len(kept_old_ids)
+    padded_vocab_size = ((actual_token_count + 63) // 64) * 64
+    if padded_vocab_size < target_vocab_size:
+        padded_vocab_size = target_vocab_size
+
+    # Also keep one extra slot if original timestamp_token_id was outside added_tokens (151705)
+    orig_ts_id = getattr(cfg, "timestamp_token_id", None)
+    new_ts_id = actual_token_count
+    if orig_ts_id is not None and int(orig_ts_id) not in old_to_new:
+        kept_old_ids.append(int(orig_ts_id))
+        old_to_new[int(orig_ts_id)] = new_ts_id
+        actual_token_count = len(kept_old_ids)
+        padded_vocab_size = max(padded_vocab_size, ((actual_token_count + 63) // 64) * 64)
+
+    print(
+        f"[prune] Vocab pruned: {len(orig_tj['model']['vocab']) + len(orig_tj.get('added_tokens', []))} -> "
+        f"{actual_token_count} active tokens (padded_vocab_size={padded_vocab_size}, merges={len(new_tj['model']['merges'])})",
+        flush=True,
+    )
+
+    # 2. Slice tied embed_tokens / lm_head weights
+    old_embed = model.model.language_model.embed_tokens.weight.detach()
+    hidden_size = old_embed.shape[1]
+    new_embed_weight = torch.zeros((padded_vocab_size, hidden_size), dtype=old_embed.dtype)
+    idx_tensor = torch.tensor(kept_old_ids, dtype=torch.long)
+    new_embed_weight[:actual_token_count] = old_embed[idx_tensor]
+
+    model.model.language_model.embed_tokens = torch.nn.Embedding(
+        padded_vocab_size, hidden_size, dtype=old_embed.dtype
+    )
+    model.model.language_model.embed_tokens.weight = torch.nn.Parameter(new_embed_weight)
+    model.lm_head = torch.nn.Linear(hidden_size, padded_vocab_size, bias=False, dtype=old_embed.dtype)
+    model.lm_head.weight = model.model.language_model.embed_tokens.weight  # preserve weight tying!
+
+    # 3. Prune Decoder layers (28 -> keep_decoder_layers) and re-index self_attn.layer_idx
+    orig_dec_layers = len(model.model.language_model.layers)
+    dec_indices = select_uniform_indices(orig_dec_layers, keep_decoder_layers)
+    kept_dec = torch.nn.ModuleList([model.model.language_model.layers[i] for i in dec_indices])
+    for new_i, layer in enumerate(kept_dec):
+        if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "layer_idx"):
+            layer.self_attn.layer_idx = new_i
+    model.model.language_model.layers = kept_dec
+    print(f"[prune] Decoder layers: {orig_dec_layers} -> {len(kept_dec)} (indices={dec_indices})", flush=True)
+
+    # 4. Optional Encoder layer pruning
+    orig_enc_layers = len(model.model.audio_tower.layers)
+    enc_indices = list(range(orig_enc_layers))
+    if keep_encoder_layers is not None and keep_encoder_layers < orig_enc_layers:
+        enc_indices = select_uniform_indices(orig_enc_layers, keep_encoder_layers)
+        model.model.audio_tower.layers = torch.nn.ModuleList(
+            [model.model.audio_tower.layers[i] for i in enc_indices]
+        )
+        cfg.audio_config.encoder_layers = len(enc_indices)
+        cfg.audio_config.num_hidden_layers = len(enc_indices)
+        print(f"[prune] Encoder layers: {orig_enc_layers} -> {len(enc_indices)} (indices={enc_indices})", flush=True)
+
+    # 5. Update config & generation_config special token IDs and layer counts
+    cfg.text_config.vocab_size = padded_vocab_size
+    cfg.text_config.num_hidden_layers = len(kept_dec)
+    if isinstance(getattr(cfg.text_config, "layer_types", None), list):
+        cfg.text_config.layer_types = [cfg.text_config.layer_types[i] for i in dec_indices]
+    fallback_eos = old_to_new[151645]
+    cfg.audio_token_id = _remap_id_field(cfg.audio_token_id, old_to_new, fallback_eos)
+    cfg.pad_token_id = _remap_id_field(cfg.pad_token_id, old_to_new, fallback_eos)
+    cfg.eos_token_id = _remap_id_field(cfg.eos_token_id, old_to_new, fallback_eos)
+    if getattr(cfg, "timestamp_token_id", None) is not None:
+        cfg.timestamp_token_id = _remap_id_field(cfg.timestamp_token_id, old_to_new, new_ts_id)
+
+    if getattr(model, "generation_config", None) is not None:
+        model.generation_config.eos_token_id = _remap_id_field(
+            model.generation_config.eos_token_id, old_to_new, fallback_eos
+        )
+        model.generation_config.pad_token_id = _remap_id_field(
+            model.generation_config.pad_token_id, old_to_new, fallback_eos
+        )
+
+    # 6. Save model, processor files, pruned tokenizer.json, and distillation ID map
+    model.save_pretrained(out_dir, safe_serialization=True)
+    processor.save_pretrained(out_dir)
+
+    # Overwrite tokenizer.json & update tokenizer_config.json added_tokens_decoder IDs
+    (out_dir / "tokenizer.json").write_text(
+        json.dumps(new_tj, ensure_ascii=False), encoding="utf-8"
+    )
+    tc_path = out_dir / "tokenizer_config.json"
+    if tc_path.is_file():
+        tc = json.loads(tc_path.read_text(encoding="utf-8"))
+        if isinstance(tc.get("added_tokens_decoder"), dict):
+            remapped_dec = {}
+            for k_str, v_obj in tc["added_tokens_decoder"].items():
+                old_k = int(k_str)
+                if old_k in old_to_new:
+                    remapped_dec[str(old_to_new[old_k])] = v_obj
+            tc["added_tokens_decoder"] = remapped_dec
+        tc_path.write_text(json.dumps(tc, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Save exact teacher<->student ID mapping for aligned KL-divergence logit distillation!
+    total_params = sum(p.numel() for p in model.parameters())
+    meta = {
+        "name": "KVoice-ASR-Nano",
+        "base_model_id": source_model_id,
+        "license": "Apache-2.0",
+        "total_params_m": round(total_params / 1e6, 2),
+        "encoder_layers": len(enc_indices),
+        "encoder_layer_indices": enc_indices,
+        "decoder_layers": len(dec_indices),
+        "decoder_layer_indices": dec_indices,
+        "active_vocab_size": actual_token_count,
+        "padded_vocab_size": padded_vocab_size,
+        "kept_old_ids": kept_old_ids,
+        "special_ids_new": {
+            "audio_token_id": cfg.audio_token_id,
+            "pad_token_id": cfg.pad_token_id,
+            "eos_token_id": cfg.eos_token_id,
+            "timestamp_token_id": getattr(cfg, "timestamp_token_id", None),
+        },
+    }
+    (out_dir / "nano_surgery_meta.json").write_text(
+        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    print(
+        f"[prune] Saved KVoice-ASR-Nano init checkpoint -> {out_dir}\n"
+        f"  total_params={meta['total_params_m']:.2f}M  "
+        f"enc={len(enc_indices)}L  dec={len(dec_indices)}L  vocab={padded_vocab_size}",
+        flush=True,
+    )
+    return meta
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build pruned KVoice-ASR-Nano init checkpoint")
+    parser.add_argument("--source", default="Qwen/Qwen3-ASR-0.6B-hf")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=ASR_DIR / "runs" / "kvoice_asr_nano_init",
+    )
+    parser.add_argument("--keep-decoder-layers", type=int, default=6)
+    parser.add_argument("--keep-encoder-layers", type=int, default=None)
+    parser.add_argument("--target-vocab-size", type=int, default=16384)
+    args = parser.parse_args(argv)
+    prune_qwen3_asr_to_nano(
+        args.source,
+        args.out_dir,
+        keep_decoder_layers=args.keep_decoder_layers,
+        keep_encoder_layers=args.keep_encoder_layers,
+        target_vocab_size=args.target_vocab_size,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

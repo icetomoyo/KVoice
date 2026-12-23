@@ -1,0 +1,35 @@
+{
+  "name": "@kvoice/runtime",
+  "version": "0.1.0",
+  "description": "Zero-Python, modular, CPU-first offline speech frontend runtime for Node/Electron (host-injected onnxruntime-node).",
+  "license": "MPL-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./types/index.d.ts",
+      "import": "./src/index.mjs"
+    }
+  },
+  "files": [
+    "src/",
+    "types/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test --test-timeout=60000 test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "onnxruntime-node": ">=1.17.0"
+  },
+  "peerDependenciesMeta": {
+    "onnxruntime-node": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "onnxruntime-node": "^1.21.0"
+  }
+}

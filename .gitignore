@@ -1,10 +1,12 @@
 # Experiment runtime artifacts, datasets, model weights, and caches (never commit)
 .vismith/
 .venv/
+.venv-teacher/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+node_modules/
 
 # Audio, weights, checkpoints, caches, local data
 *.wav
@@ -26,10 +28,15 @@ __pycache__/
 *.tgz
 *.zip
 
-experiments/turn-detection/.cache/
-experiments/turn-detection/data/
-experiments/turn-detection/artifacts/
-experiments/turn-detection/runs/
-experiments/turn-detection/models/
-experiments/turn-detection/replay_bundle/
-experiments/turn-detection/.venv/
+# Raw nearfield recordings & local eval outputs (never commit personal audio)
+eval/**/recordings/
+eval/**/outputs/
+
+experiments/*/.cache/
+experiments/*/data/
+experiments/*/artifacts/
+experiments/*/runs/
+experiments/*/models/
+experiments/*/replay_bundle/
+experiments/*/.venv/
+experiments/*/.venv-teacher/
