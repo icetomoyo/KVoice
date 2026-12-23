@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -67,6 +68,8 @@ def label_manifest(
     max_new_tokens: int = 128,
     resume: bool = True,
     require_snapshots: bool = False,
+    sync_to: Path | None = None,
+    sync_every: int = 250,
 ) -> dict[str, Any]:
     records = load_jsonl(train_dir / "train.jsonl")
     assert_train_manifest_compliant(records, require_snapshots=require_snapshots, max_synthetic_ratio=0.25)
@@ -82,7 +85,13 @@ def label_manifest(
     pending = [r for r in records if str(r["id"]) not in done_ids]
     if not pending:
         print("[label] All records already processed!", flush=True)
+        if sync_to is not None and out_manifest.is_file():
+            sync_to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(out_manifest, sync_to)
         return {"total": len(records), "kept": kept_count}
+
+    # Sort pending by duration to minimize padding waste (~1.8-2.5x faster GPU batching)
+    pending.sort(key=lambda r: float(r.get("duration_sec", 0.0)))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
@@ -171,6 +180,11 @@ def label_manifest(
                 kept_count += 1
 
             fout.flush()
+            if sync_to is not None and (processed % sync_every < batch_size or start + batch_size >= len(pending)):
+                sync_to.parent.mkdir(parents=True, exist_ok=True)
+                tmp_sync = sync_to.with_suffix(sync_to.suffix + ".tmp")
+                shutil.copy2(out_manifest, tmp_sync)
+                tmp_sync.replace(sync_to)
             if processed % 200 < batch_size or start + batch_size >= len(pending):
                 elapsed = time.perf_counter() - t0
                 rate = processed / max(1e-6, elapsed)
@@ -192,6 +206,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-mer", type=float, default=0.12)
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--require-snapshots", action="store_true")
+    parser.add_argument("--sync-to", type=Path, default=None, help="Periodically mirror manifest to Google Drive")
+    parser.add_argument("--sync-every", type=int, default=250, help="Mirror interval in processed clips")
     args = parser.parse_args(argv)
 
     out_p = args.out_manifest or (args.train_dir / "train_teacher_aligned.jsonl")
@@ -203,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         max_mer=args.max_mer,
         resume=not args.no_resume,
         require_snapshots=args.require_snapshots,
+        sync_to=args.sync_to,
+        sync_every=args.sync_every,
     )
     return 0
 

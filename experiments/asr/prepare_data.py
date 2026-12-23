@@ -21,6 +21,7 @@ import io
 import json
 import sys
 import tarfile
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -220,6 +221,20 @@ def _export_hf_split(
     return records
 
 
+def _hf_download_retry(repo: str, filename: str, *, repo_type: str = "dataset", retries: int = 4) -> Path:
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            return Path(hf_hub_download(repo, filename, repo_type=repo_type))
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries:
+                wait = min(30, 3 * attempt)
+                print(f"[prepare] WARN: download {filename} failed (attempt {attempt}/{retries}: {exc}); retrying in {wait}s...", flush=True)
+                time.sleep(wait)
+    raise RuntimeError(f"Failed to download {repo}/{filename} after {retries} attempts: {last_exc}") from last_exc
+
+
 def _export_aishell1_speakers(
     wav_dir: Path,
     *,
@@ -231,9 +246,7 @@ def _export_aishell1_speakers(
     """Download resumable speaker tarballs from Apache-2.0 `AISHELL/AISHELL-1` on HuggingFace."""
     wav_dir.mkdir(parents=True, exist_ok=True)
     repo = "AISHELL/AISHELL-1"
-    transcript_p = Path(
-        hf_hub_download(repo, "data_aishell/transcript/aishell_transcript_v0.8.txt", repo_type="dataset")
-    )
+    transcript_p = _hf_download_retry(repo, "data_aishell/transcript/aishell_transcript_v0.8.txt")
     transcripts: dict[str, str] = {}
     for line in transcript_p.read_text(encoding="utf-8").splitlines():
         parts = line.strip().split(maxsplit=1)
@@ -245,10 +258,10 @@ def _export_aishell1_speakers(
     selected_tars = tar_files[:num_speakers]
 
     records: list[dict[str, Any]] = []
-    for tar_rel in selected_tars:
+    for spk_idx, tar_rel in enumerate(selected_tars, start=1):
         if len(records) >= max_samples:
             break
-        local_tar = Path(hf_hub_download(repo, tar_rel, repo_type="dataset"))
+        local_tar = _hf_download_retry(repo, tar_rel)
         with tarfile.open(local_tar, "r:gz") as tf:
             for member in tf.getmembers():
                 if len(records) >= max_samples:
@@ -287,6 +300,8 @@ def _export_aishell1_speakers(
                         "terms": [],
                     }
                 )
+        if spk_idx == 1 or spk_idx % 5 == 0 or spk_idx == len(selected_tars):
+            print(f"[prepare] AISHELL-1 progress: {spk_idx}/{len(selected_tars)} speakers ({len(records)} clips)", flush=True)
     print(f"[prepare] Exported {len(records)} clips from AISHELL-1 ({len(selected_tars)} speakers) -> {wav_dir}", flush=True)
     return records
 
@@ -312,7 +327,7 @@ def _export_librispeech_parquet_shards(
     for rel in shards:
         if len(records) >= max_samples:
             break
-        local_pq = Path(hf_hub_download(repo, rel, repo_type="dataset"))
+        local_pq = _hf_download_retry(repo, rel)
         table = pq.read_table(local_pq, columns=["audio", "text"])
         audios = table["audio"].to_pylist()
         texts = table["text"].to_pylist()

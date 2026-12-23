@@ -294,12 +294,13 @@ def main(argv: list[str] | None = None) -> int:
     for p in teacher.parameters():
         p.requires_grad = False
 
+    dec_layers = len(student.model.language_model.layers)
     if not args.unfreeze_encoder:
         for p in student.model.audio_tower.parameters():
             p.requires_grad = False
-        print("[stage1] Audio Encoder FROZEN (shared forward with teacher); training 6L Decoder + 16k Vocab!", flush=True)
+        print(f"[stage1] Audio Encoder FROZEN (shared forward with teacher); training {dec_layers}L Decoder + {padded_vocab} Vocab!", flush=True)
     else:
-        print("[stage2] Audio Encoder UNFROZEN (end-to-end joint distillation)!", flush=True)
+        print(f"[stage2] Audio Encoder UNFROZEN (end-to-end joint distillation, {dec_layers}L Decoder)!", flush=True)
 
     trainable_params = [p for p in student.parameters() if p.requires_grad]
     print(
@@ -395,7 +396,14 @@ def main(argv: list[str] | None = None) -> int:
             input_features = batch["input_features"].to(device=device, dtype=dtype, non_blocking=True)
             input_features_mask = batch["input_features_mask"].to(device, non_blocking=True)
 
-            # Teacher forward (no_grad): compute shared audio_embeds + exact aligned logits!
+            # Shift for causal LM next-token prediction and check supervised positions early
+            shift_labels = labels[:, 1:].contiguous()
+            sup_mask = shift_labels != -100
+            if not sup_mask.any():
+                continue
+
+            # Teacher forward (no_grad): compute shared audio_embeds + exact aligned target logits,
+            # then immediately drop full (B, L, 151936) teacher logits tensor to save ~1-1.5 GB VRAM!
             with torch.no_grad():
                 teacher_audio = teacher.model.get_audio_features(
                     input_features, input_features_mask, return_dict=True
@@ -404,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
                 teacher_logits_full = forward_decoder_with_shared_audio(
                     teacher, teacher_input_ids, attention_mask, teacher_audio
                 )
+                t_sup = teacher_logits_full[:, :-1, :][sup_mask][:, kept_old_ids].float()
+                del teacher_logits_full
 
             # Student forward
             if not args.unfreeze_encoder:
@@ -418,18 +428,8 @@ def main(argv: list[str] | None = None) -> int:
                     student, input_ids, attention_mask, student_audio
                 )
 
-            # Shift for causal LM next-token prediction and select ONLY supervised positions!
-            shift_s_logits = student_logits_full[:, :-1, :].contiguous()
-            shift_t_logits = teacher_logits_full[:, :-1, :].contiguous()
-            shift_labels = labels[:, 1:].contiguous()
-
-            sup_mask = shift_labels != -100
-            if not sup_mask.any():
-                continue
-
-            s_sup = shift_s_logits[sup_mask][:, :active_vocab].float()  # (N_sup, active_vocab)
-            t_sup = shift_t_logits[sup_mask][:, kept_old_ids].float()   # (N_sup, active_vocab)
-            y_sup = shift_labels[sup_mask]                              # (N_sup,)
+            s_sup = student_logits_full[:, :-1, :][sup_mask][:, :active_vocab].float()  # (N_sup, active_vocab)
+            y_sup = shift_labels[sup_mask]                                              # (N_sup,)
 
             ce_loss = F.cross_entropy(s_sup, y_sup)
             kl_loss = F.kl_div(

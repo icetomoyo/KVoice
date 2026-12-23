@@ -2,7 +2,19 @@
 
 所有重 GPU 教师批量打标与蒸馏训练统一运行在 **Google Colab（推荐 A100 40GB/80GB 或 L4）**，彻底释放本地工作站显卡。
 
-## 3 步开跑
+## 无头 SSH / Agent 托管运行约定
+
+在免密 Mac（`icetomoyo@192.168.1.249`）上通过无头 SSH 操作 `google-colab-cli` 时，**一律使用 `--auth=adc`**（走 Application Default Credentials，绕开 macOS Keychain 非交互锁）：
+
+```bash
+colab --auth=adc sessions
+colab --auth=adc usage
+colab --auth=adc new --gpu A100 -s kvoice-asr-nano
+# 训练完毕务必释放 VM 节省计算单元：
+colab --auth=adc stop -s kvoice-asr-nano
+```
+
+## 3 步开跑（浏览器方式）
 
 1. **推送代码到 GitHub `main`**（`git push origin main`）。
 2. **一键在 Google Colab 打开本笔记本**：
