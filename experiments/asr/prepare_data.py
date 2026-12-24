@@ -67,6 +67,14 @@ LICENSE_SOURCES: dict[str, tuple[str, str]] = {
         "https://raw.githubusercontent.com/QwenLM/Qwen3-ASR/main/LICENSE",
         "Qwen3-ASR - Apache License 2.0 (https://github.com/QwenLM/Qwen3-ASR)",
     ),
+    "fun_asr_nano": (
+        "https://www.apache.org/licenses/LICENSE-2.0.txt",
+        "Fun-ASR-Nano-CTC - Apache License 2.0 (https://github.com/modelscope/FunASR)",
+    ),
+    "ami_ihm": (
+        "https://creativecommons.org/licenses/by/4.0/legalcode.txt",
+        "AMI Meeting Corpus (IHM) - CC-BY-4.0 (https://groups.inf.ed.ac.uk/ami/corpus/)",
+    ),
     "firered_asr2": (
         "https://raw.githubusercontent.com/FireRedTeam/FireRedASR/main/LICENSE",
         "FireRedASR / FireRedASR2 - Apache License 2.0 (https://github.com/FireRedTeam/FireRedASR)",
@@ -585,6 +593,78 @@ def _export_librispeech_parquet_shards(
     return records
 
 
+def _export_ami_ihm_parquet_shards(
+    wav_dir: Path,
+    *,
+    num_shards: int = 42,
+    max_samples: int = 80000,
+    min_sec: float = 0.8,
+    max_sec: float = 15.0,
+    use_flac: bool = True,
+    cleanup_cache: bool = True,
+) -> list[dict[str, Any]]:
+    """Download resumable parquet shards of `edinburghcstr/ami` (IHM, CC-BY-4.0, real multi-accent conversational EN)."""
+    import pyarrow.parquet as pq
+
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    repo = "edinburghcstr/ami"
+    all_files = HfApi().list_repo_files(repo, repo_type="dataset")
+    shards = sorted(f for f in all_files if f.startswith("ihm/train-") and f.endswith(".parquet"))[:num_shards]
+
+    records: list[dict[str, Any]] = []
+    idx = 0
+    for s_idx, rel in enumerate(shards, start=1):
+        if len(records) >= max_samples:
+            break
+        local_pq = _hf_download_retry(repo, rel)
+        table = pq.read_table(local_pq, columns=["audio", "text"])
+        audios = table["audio"].to_pylist()
+        texts = table["text"].to_pylist()
+        for audio_obj, raw_text in zip(audios, texts):
+            if len(records) >= max_samples:
+                break
+            idx += 1
+            raw_text = str(raw_text or "").strip()
+            norm_text = normalize_transcript(raw_text)
+            if not norm_text or len(norm_text.split()) < 2 or not isinstance(audio_obj, dict) or not audio_obj.get("bytes"):
+                continue
+            try:
+                arr, orig_sr = sf.read(io.BytesIO(audio_obj["bytes"]), dtype="float32")
+            except Exception:
+                continue
+            wav = _resample_if_needed(arr, int(orig_sr))
+            dur = float(wav.size / SR)
+            if dur < min_sec or dur > max_sec:
+                continue
+            rec_id = f"en_ami_{idx:06d}"
+            out_p = _write_audio_compact(wav_dir / rec_id, wav, use_flac=use_flac)
+            records.append(
+                {
+                    "id": rec_id,
+                    "audio_path": str(out_p.relative_to(wav_dir.parent.parent)).replace("\\", "/"),
+                    "text": norm_text,
+                    "raw_text": raw_text.lower(),
+                    "duration_sec": round(dur, 3),
+                    "source_id": "ami_ihm",
+                    "split": "train",
+                    "category": "en_ami_conv",
+                    "terms": [],
+                }
+            )
+        if cleanup_cache:
+            try:
+                real_p = local_pq.resolve()
+                if real_p.is_file():
+                    real_p.unlink()
+            except OSError:
+                pass
+        if s_idx == 1 or s_idx % 10 == 0 or s_idx == len(shards):
+            hrs = sum(r["duration_sec"] for r in records) / 3600.0
+            print(f"[prepare] AMI IHM (conv EN): {s_idx}/{len(shards)} shards ({len(records)} clips, {hrs:.1f}h)", flush=True)
+    print(f"[prepare] Exported {len(records)} clips from AMI IHM ({len(shards)} shards) -> {wav_dir}", flush=True)
+    return records
+
+
 def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as f:
@@ -596,10 +676,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Prepare compliant public ASR train & eval manifests")
     parser.add_argument(
         "--preset",
-        choices=["licenses_only", "eval_only", "poc_fast", "nano_stage1", "nano_scale_700h", "poc_medium"],
+        choices=["licenses_only", "eval_only", "poc_fast", "nano_stage1", "nano_scale_700h", "lite_sota", "poc_medium"],
         default="poc_fast",
         help="Dataset size preset (all Zero-SA / Zero-NC public multi-environment corpora)",
     )
+    parser.add_argument("--ami-shards", type=int, default=42, help="AMI IHM conversational EN shards (42=full ~77h)")
     parser.add_argument("--skip-aishell3", action="store_true", help="Skip AISHELL-3 in nano_scale_700h")
     parser.add_argument("--ls360-shards", type=int, default=24, help="LibriSpeech train.360 shards (48=full 360h)")
     parser.add_argument("--ls500-shards", type=int, default=24, help="LibriSpeech train.500 noisy shards (64=full 500h)")
@@ -644,6 +725,78 @@ def main(argv: list[str] | None = None) -> int:
     train_records: list[dict[str, Any]] = []
     if args.preset == "eval_only":
         n_eval = args.eval_per_split
+    elif args.preset == "lite_sota":
+        tmp_dir = out_dir / "_tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        # 1. Mandarin real speech (~225h, Apache-2.0 + CC-BY-4.0): AISHELL-1 + AISHELL-3 + FLEURS zh
+        train_records.extend(_export_aishell1_full_tgz(out_dir / "wavs" / "zh_aishell1", tmp_dir, use_flac=True))
+        if not args.skip_aishell3:
+            try:
+                train_records.extend(_export_aishell3_tgz(out_dir / "wavs" / "zh_aishell3", tmp_dir, use_flac=True))
+            except Exception as exc:
+                print(f"[prepare] WARN: AISHELL-3 download failed ({exc}); continuing without AISHELL-3", flush=True)
+        train_records.extend(
+            _export_hf_split(
+                "google/fleurs", "cmn_hans_cn", "train",
+                source_id="google_fleurs", out_split="train", category="zh_fleurs",
+                wav_dir=out_dir / "wavs" / "fleurs_zh_train", text_field="transcription",
+                max_samples=3500, streaming=False,
+            )
+        )
+        # 2. Conversational + multi-accent + noisy English (~270h, CC-BY-4.0): AMI IHM + FLEURS en + LS100 + LS500
+        if args.ami_shards > 0:
+            try:
+                train_records.extend(
+                    _export_ami_ihm_parquet_shards(
+                        out_dir / "wavs" / "en_ami_ihm",
+                        num_shards=args.ami_shards,
+                        max_samples=80000,
+                        use_flac=True,
+                        cleanup_cache=True,
+                    )
+                )
+            except Exception as exc:
+                print(f"[prepare] WARN: AMI IHM download failed ({exc}); continuing", flush=True)
+        train_records.extend(
+            _export_hf_split(
+                "google/fleurs", "en_us", "train",
+                source_id="google_fleurs", out_split="train", category="en_fleurs",
+                wav_dir=out_dir / "wavs" / "fleurs_en_train", text_field="transcription",
+                max_samples=3500, streaming=False,
+            )
+        )
+        train_records.extend(
+            _export_librispeech_parquet_shards(
+                out_dir / "wavs" / "librispeech_100",
+                num_shards=14, split_substr="train.100", max_samples=50000,
+                use_flac=True, cleanup_cache=True, id_prefix="en_ls100",
+            )
+        )
+        if args.ls360_shards > 0:
+            train_records.extend(
+                _export_librispeech_parquet_shards(
+                    out_dir / "wavs" / "librispeech_360",
+                    num_shards=args.ls360_shards, split_substr="train.360", max_samples=60000,
+                    use_flac=True, cleanup_cache=True, id_prefix="en_ls360",
+                )
+            )
+        if args.ls500_shards > 0:
+            train_records.extend(
+                _export_librispeech_parquet_shards(
+                    out_dir / "wavs" / "librispeech_500",
+                    num_shards=args.ls500_shards, split_substr="train.500", max_samples=80000,
+                    use_flac=True, cleanup_cache=True, id_prefix="en_ls500",
+                )
+            )
+
+        gate_res = assert_train_manifest_compliant(
+            train_records, require_snapshots=args.archive_licenses, max_synthetic_ratio=0.25
+        )
+        print(f"[compliance] PASS: {gate_res.checked_records} train records, sources={gate_res.sources_seen}", flush=True)
+        write_jsonl(out_dir / "train.jsonl", train_records)
+        total_tr_h = sum(r["duration_sec"] for r in train_records) / 3600.0
+        print(f"[done] Prepared {out_dir}: train={len(train_records)} ({total_tr_h:.2f}h)", flush=True)
+        return 0
     elif args.preset == "nano_scale_700h":
         tmp_dir = out_dir / "_tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)

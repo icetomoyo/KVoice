@@ -138,6 +138,13 @@
       "url": "https://github.com/QwenLM/Qwen3-ASR",
       "snapshot_file": "qwen3_asr.LICENSE.txt"
     },
+    "fun_asr_nano": {
+      "name": "FunAudioLLM/Fun-ASR-Nano (Apache-2.0 Base Encoder/CTC)",
+      "kind": "model",
+      "license": "Apache-2.0",
+      "url": "https://github.com/modelscope/FunASR",
+      "snapshot_file": "fun_asr_nano.LICENSE.txt"
+    },
     "firered_asr2": {
       "name": "FireRedTeam/FireRedASR2 (AED / LLM)",
       "kind": "teacher",

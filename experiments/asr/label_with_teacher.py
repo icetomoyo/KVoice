@@ -66,6 +66,7 @@ def label_manifest(
     batch_size: int = 8,
     max_mer: float = 0.12,
     max_new_tokens: int = 128,
+    max_clips: int = 0,
     resume: bool = True,
     require_snapshots: bool = False,
     sync_to: Path | None = None,
@@ -73,6 +74,36 @@ def label_manifest(
 ) -> dict[str, Any]:
     records = load_jsonl(train_dir / "train.jsonl")
     assert_train_manifest_compliant(records, require_snapshots=require_snapshots, max_synthetic_ratio=0.25)
+
+    if max_clips > 0 and len(records) > max_clips:
+        # Stratified balanced selection across all categories (keeps all FLEURS, balances AISHELL/AMI/LibriSpeech)
+        import random
+        from collections import defaultdict
+
+        rng = random.Random(42)
+        by_cat: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for r in records:
+            by_cat[str(r.get("category", "other"))].append(r)
+        for lst in by_cat.values():
+            rng.shuffle(lst)
+        selected: list[dict[str, Any]] = []
+        cats = sorted(by_cat.keys())
+        idx_map = {c: 0 for c in cats}
+        while len(selected) < max_clips:
+            added_any = False
+            for c in cats:
+                if idx_map[c] < len(by_cat[c]) and len(selected) < max_clips:
+                    selected.append(by_cat[c][idx_map[c]])
+                    idx_map[c] += 1
+                    added_any = True
+            if not added_any:
+                break
+        print(
+            f"[label] Stratified cap max_clips={max_clips} from {len(records)} total: "
+            + ", ".join(f"{c}={idx_map[c]}" for c in cats),
+            flush=True,
+        )
+        records = selected
 
     done_ids: set[str] = set()
     kept_count = 0
@@ -204,6 +235,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--teacher-id", default="Qwen/Qwen3-ASR-0.6B-hf")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--max-mer", type=float, default=0.12)
+    parser.add_argument("--max-clips", type=int, default=0, help="Optional stratified cap across categories (0=all)")
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--require-snapshots", action="store_true")
     parser.add_argument("--sync-to", type=Path, default=None, help="Periodically mirror manifest to Google Drive")
@@ -217,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
         teacher_id=args.teacher_id,
         batch_size=args.batch_size,
         max_mer=args.max_mer,
+        max_clips=args.max_clips,
         resume=not args.no_resume,
         require_snapshots=args.require_snapshots,
         sync_to=args.sync_to,
