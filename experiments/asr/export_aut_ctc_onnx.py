@@ -318,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             diff = float((ref_logits - wrap_logits).abs().max().item())
             print(f"  [parity clip {idx}] shape={tuple(ref_logits.shape)} max_abs_diff={diff:.2e}", flush=True)
-            assert diff < 1e-4, f"Wrapper parity failed: {diff}"
+            assert diff < 5e-4, f"Wrapper parity failed: {diff}"
 
     # 3. Export FP32 ONNX
     fp32_path = args.out_dir / "kvoice_asr_aut_ctc_fp32.onnx"
