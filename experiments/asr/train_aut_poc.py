@@ -19,6 +19,7 @@ Key engineering fixes vs v2:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import random
@@ -287,8 +288,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     else:
         ctc_tok = BilingualCtcTokenizer.train_from_texts(
             [_clean_text_for_ctc(r) for r in train_records],
-            max_zh_chars=4500,
-            en_bpe_vocab_size=1500,
+            max_zh_chars=args.ctc_max_zh_chars,
+            en_bpe_vocab_size=args.ctc_en_bpe_size,
+            min_zh_freq=args.ctc_min_zh_freq,
         )
         ctc_tok.save(ctc_vocab_path)
     print(f"[tok] CTC vocab size: {ctc_tok.vocab_size}", flush=True)
@@ -405,29 +407,27 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             opt_steps_ep = 0
             optimizer.zero_grad(set_to_none=True)
 
-            for b_start in range(0, len(order), args.batch_size):
-                if args.max_steps_per_epoch is not None and opt_steps_ep >= args.max_steps_per_epoch:
-                    break
-                idxs = order[b_start : b_start + args.batch_size]
-                wavs: list[np.ndarray] = []
-                ctc_targets_list: list[list[int]] = []
-                aed_targets_list: list[list[int]] = []
-
-                for idx in idxs:
+            # Fast 4-thread audio/mel prefetching keeps L4/A100 GPU saturated on 700h runs!
+            def _load_batch_items(batch_idxs: list[int], batch_seed: int):
+                lrng = random.Random(batch_seed)
+                b_wavs: list[np.ndarray] = []
+                b_ctc: list[list[int]] = []
+                b_aed: list[list[int]] = []
+                for idx in batch_idxs:
                     rec = train_records[idx]
                     try:
                         if (
                             args.concat_cs_prob > 0
                             and zh_pool
                             and en_pool
-                            and rng.random() < args.concat_cs_prob
+                            and lrng.random() < args.concat_cs_prob
                         ):
-                            rz = rng.choice(zh_pool)
-                            re_rec = rng.choice(en_pool)
+                            rz = lrng.choice(zh_pool)
+                            re_rec = lrng.choice(en_pool)
                             wz = read_audio_16k_mono(args.train_dir / rz["audio_path"])
                             we = read_audio_16k_mono(args.train_dir / re_rec["audio_path"])
-                            gap = np.zeros(int(rng.uniform(0.06, 0.14) * SR), dtype=np.float32)
-                            if rng.random() < 0.5:
+                            gap = np.zeros(int(lrng.uniform(0.06, 0.14) * SR), dtype=np.float32)
+                            if lrng.random() < 0.5:
                                 w = np.concatenate([wz, gap, we])
                                 txt_ctc = f"{_clean_text_for_ctc(rz)} {_clean_text_for_ctc(re_rec)}"
                                 txt_aed = f"{_clean_text_for_aed(rz)} {_clean_text_for_aed(re_rec)}"
@@ -450,80 +450,105 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
                             aed_ids = aed_tok.encode(txt_aed).ids
                             if not aed_ids or len(aed_ids) > 220:
                                 continue
-                            aed_targets_list.append(aed_ids)
-                        wavs.append(w)
-                        ctc_targets_list.append(ctc_ids)
+                            b_aed.append(aed_ids)
+                        b_wavs.append(w)
+                        b_ctc.append(ctc_ids)
                     except Exception:
                         continue
-
-                if not wavs:
-                    continue
-
-                feats, fmask = extract_aut_mel_batch(feature_extractor, wavs)
+                if not b_wavs:
+                    return None
+                f_b, m_b = extract_aut_mel_batch(feature_extractor, b_wavs)
                 if args.spec_augment:
-                    feats = apply_mel_spec_augment(feats, fmask, rng)
-                feats = feats.to(device=device, dtype=dtype, non_blocking=True)
-                fmask = fmask.to(device=device, non_blocking=True)
+                    f_b = apply_mel_spec_augment(f_b, m_b, lrng)
+                return f_b, m_b, b_ctc, b_aed
 
-                ctc_flat = torch.tensor([t for seq in ctc_targets_list for t in seq], dtype=torch.long, device=device)
-                ctc_t_lens = torch.tensor([len(seq) for seq in ctc_targets_list], dtype=torch.long, device=device)
+            batch_slices = [order[s : s + args.batch_size] for s in range(0, len(order), args.batch_size)]
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                pending_futs = []
+                prefetch = 4
+                for bi in range(min(prefetch, len(batch_slices))):
+                    pending_futs.append(pool.submit(_load_batch_items, batch_slices[bi], args.seed + global_epoch * 100000 + bi))
+                next_submit = min(prefetch, len(batch_slices))
 
-                if args.arch == "ctc":
-                    logits, out_lens = model(feats, fmask, enc_noise_std=args.enc_noise_std)
-                    log_probs = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)  # (T, B, V)
-                    main_loss = ctc_loss_fn(log_probs, ctc_flat, out_lens.to(torch.long), ctc_t_lens)
-                    aux_loss = torch.zeros((), device=device)
-                    total_loss = main_loss
-                else:
-                    assert aed_meta is not None
-                    bos_id, eos_id, pad_id = aed_meta["bos_id"], aed_meta["eos_id"], aed_meta["pad_id"]
-                    max_y = max(len(s) for s in aed_targets_list) + 1  # +BOS or +EOS
-                    dec_in = torch.full((len(wavs), max_y), pad_id, dtype=torch.long, device=device)
-                    dec_lbl = torch.full((len(wavs), max_y), -100, dtype=torch.long, device=device)
-                    for i, seq in enumerate(aed_targets_list):
-                        dec_in[i, 0] = bos_id
-                        dec_in[i, 1 : 1 + len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
-                        dec_lbl[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
-                        dec_lbl[i, len(seq)] = eos_id
-
-                    aed_logits, aux_ctc_logits, aux_ctc_lens = model(
-                        feats, fmask, dec_in, enc_noise_std=args.enc_noise_std
-                    )
-                    main_loss = F.cross_entropy(
-                        aed_logits.float().reshape(-1, aed_logits.shape[-1]),
-                        dec_lbl.reshape(-1),
-                        ignore_index=-100,
-                        label_smoothing=0.05,
-                    )
-                    aux_log_probs = F.log_softmax(aux_ctc_logits.float(), dim=-1).transpose(0, 1)
-                    aux_loss = ctc_loss_fn(aux_log_probs, ctc_flat, aux_ctc_lens.to(torch.long), ctc_t_lens)
-                    total_loss = (1.0 - args.aux_ctc_weight) * main_loss + args.aux_ctc_weight * aux_loss
-
-                loss_scaled = total_loss / args.grad_accum
-                if torch.isfinite(loss_scaled):
-                    loss_scaled.backward()
-                    sum_loss += float(total_loss.item())
-                    sum_main += float(main_loss.item())
-                    sum_aux += float(aux_loss.item())
-                    n_micro += 1
-
-                if n_micro % args.grad_accum == 0:
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in model.parameters() if p.requires_grad], 1.0
-                    )
-                    optimizer.step()
-                    scheduler.step()
-                    optimizer.zero_grad(set_to_none=True)
-                    opt_steps_ep += 1
-
-                    if opt_steps_ep == 1 or opt_steps_ep % 50 == 0:
-                        lrs = "/".join(f"{g['lr']:.1e}" for g in optimizer.param_groups)
-                        print(
-                            f"  [{args.arch} ep {global_epoch}/{total_epochs} step {opt_steps_ep}] "
-                            f"loss={sum_loss/n_micro:.3f} (main={sum_main/n_micro:.3f}, aux={sum_aux/n_micro:.3f}) "
-                            f"lr={lrs}",
-                            flush=True,
+                for bi in range(len(batch_slices)):
+                    if args.max_steps_per_epoch is not None and opt_steps_ep >= args.max_steps_per_epoch:
+                        break
+                    loaded = pending_futs.pop(0).result()
+                    if next_submit < len(batch_slices):
+                        pending_futs.append(
+                            pool.submit(_load_batch_items, batch_slices[next_submit], args.seed + global_epoch * 100000 + next_submit)
                         )
+                        next_submit += 1
+                    if loaded is None:
+                        continue
+
+                    feats, fmask, ctc_targets_list, aed_targets_list = loaded
+                    feats = feats.to(device=device, dtype=dtype, non_blocking=True)
+                    fmask = fmask.to(device=device, non_blocking=True)
+
+                    ctc_flat = torch.tensor([t for seq in ctc_targets_list for t in seq], dtype=torch.long, device=device)
+                    ctc_t_lens = torch.tensor([len(seq) for seq in ctc_targets_list], dtype=torch.long, device=device)
+
+                    if args.arch == "ctc":
+                        logits, out_lens = model(feats, fmask, enc_noise_std=args.enc_noise_std)
+                        log_probs = F.log_softmax(logits.float(), dim=-1).transpose(0, 1)  # (T, B, V)
+                        main_loss = ctc_loss_fn(log_probs, ctc_flat, out_lens.to(torch.long), ctc_t_lens)
+                        aux_loss = torch.zeros((), device=device)
+                        total_loss = main_loss
+                    else:
+                        assert aed_meta is not None
+                        bos_id, eos_id, pad_id = aed_meta["bos_id"], aed_meta["eos_id"], aed_meta["pad_id"]
+                        max_y = max(len(s) for s in aed_targets_list) + 1  # +BOS or +EOS
+                        dec_in = torch.full((len(ctc_targets_list), max_y), pad_id, dtype=torch.long, device=device)
+                        dec_lbl = torch.full((len(ctc_targets_list), max_y), -100, dtype=torch.long, device=device)
+                        for i, seq in enumerate(aed_targets_list):
+                            dec_in[i, 0] = bos_id
+                            dec_in[i, 1 : 1 + len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+                            dec_lbl[i, : len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+                            dec_lbl[i, len(seq)] = eos_id
+
+                        aed_logits, aux_ctc_logits, aux_ctc_lens = model(
+                            feats, fmask, dec_in, enc_noise_std=args.enc_noise_std
+                        )
+                        main_loss = F.cross_entropy(
+                            aed_logits.float().reshape(-1, aed_logits.shape[-1]),
+                            dec_lbl.reshape(-1),
+                            ignore_index=-100,
+                            label_smoothing=0.05,
+                        )
+                        aux_log_probs = F.log_softmax(aux_ctc_logits.float(), dim=-1).transpose(0, 1)
+                        aux_loss = ctc_loss_fn(aux_log_probs, ctc_flat, aux_ctc_lens.to(torch.long), ctc_t_lens)
+                        total_loss = (1.0 - args.aux_ctc_weight) * main_loss + args.aux_ctc_weight * aux_loss
+
+                    loss_scaled = total_loss / args.grad_accum
+                    if torch.isfinite(loss_scaled):
+                        loss_scaled.backward()
+                        sum_loss += float(total_loss.item())
+                        sum_main += float(main_loss.item())
+                        sum_aux += float(aux_loss.item())
+                        n_micro += 1
+
+                    if n_micro % args.grad_accum == 0:
+                        torch.nn.utils.clip_grad_norm_(
+                            [p for p in model.parameters() if p.requires_grad], 1.0
+                        )
+                        optimizer.step()
+                        scheduler.step()
+                        optimizer.zero_grad(set_to_none=True)
+                        opt_steps_ep += 1
+
+                        if opt_steps_ep == 1 or opt_steps_ep % 50 == 0:
+                            lrs = "/".join(f"{g['lr']:.1e}" for g in optimizer.param_groups)
+                            print(
+                                f"  [{args.arch} ep {global_epoch}/{total_epochs} step {opt_steps_ep}] "
+                                f"loss={sum_loss/n_micro:.3f} (main={sum_main/n_micro:.3f}, aux={sum_aux/n_micro:.3f}) "
+                                f"lr={lrs}",
+                                flush=True,
+                            )
+                        if args.save_every_steps > 0 and opt_steps_ep % args.save_every_steps == 0:
+                            payload = {"cfg_meta": model.cfg_meta, "epoch": global_epoch, "step": opt_steps_ep, "state_dict": model.state_dict()}
+                            torch.save(payload, args.out_dir / "latest.pt")
+                            print(f"  [ckpt] Saved mid-epoch resumable checkpoint -> {args.out_dir / 'latest.pt'}", flush=True)
 
             if n_micro % args.grad_accum != 0:
                 torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
@@ -642,6 +667,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--enc-noise-std", type=float, default=0.02)
     parser.add_argument("--spec-augment", action="store_true", default=True)
     parser.add_argument("--no-spec-augment", dest="spec_augment", action="store_false")
+    parser.add_argument("--ctc-max-zh-chars", type=int, default=4500)
+    parser.add_argument("--ctc-en-bpe-size", type=int, default=1500)
+    parser.add_argument("--ctc-min-zh-freq", type=int, default=1)
+    parser.add_argument("--save-every-steps", type=int, default=0)
     parser.add_argument("--eval-max-per-cat", type=int, default=25)
     parser.add_argument("--max-steps-per-epoch", type=int, default=None)
     parser.add_argument("--require-snapshots", action="store_true")

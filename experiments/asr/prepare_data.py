@@ -19,6 +19,7 @@ import argparse
 import datetime as dt
 import io
 import json
+import shutil
 import sys
 import tarfile
 import time
@@ -306,25 +307,235 @@ def _export_aishell1_speakers(
     return records
 
 
+def _download_url_with_retry(url: str, dest: Path, *, retries: int = 4) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 1_000_000:
+        return dest
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            print(f"[prepare] Downloading {url} -> {dest.name} (attempt {attempt}/{retries})...", flush=True)
+            req = urllib.request.Request(url, headers={"User-Agent": "KVoice-Data-Prep/1.0"})
+            with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as fout:
+                shutil.copyfileobj(resp, fout, length=1024 * 1024)
+            return dest
+        except Exception as exc:
+            last_exc = exc
+            if dest.is_file():
+                dest.unlink()
+            if attempt < retries:
+                time.sleep(min(30, 5 * attempt))
+    raise RuntimeError(f"Failed downloading {url}: {last_exc}") from last_exc
+
+
+def _write_audio_compact(path: Path, wav: np.ndarray, use_flac: bool = True) -> Path:
+    if use_flac:
+        out_p = path.with_suffix(".flac")
+        if not out_p.is_file():
+            sf.write(str(out_p), wav, SR, format="FLAC", subtype="PCM_16")
+        return out_p
+    out_p = path.with_suffix(".wav")
+    if not out_p.is_file():
+        sf.write(str(out_p), wav, SR, subtype="PCM_16")
+    return out_p
+
+
+def _export_aishell1_full_tgz(
+    wav_dir: Path,
+    tmp_dir: Path,
+    *,
+    use_flac: bool = True,
+    min_sec: float = 0.5,
+    max_sec: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Download & stream-extract full Apache-2.0 AISHELL-1 train split (~150h, 120k clips)."""
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        tgz_path = _hf_download_retry("JazerJu/aishell1-full-slr33", "data_aishell.tgz")
+        cleanup_tgz = True
+    except Exception:
+        tgz_path = _download_url_with_retry(
+            "https://us.openslr.org/resources/33/data_aishell.tgz", tmp_dir / "data_aishell.tgz"
+        )
+        cleanup_tgz = True
+
+    records: list[dict[str, Any]] = []
+    transcripts: dict[str, str] = {}
+    with tarfile.open(tgz_path, "r:gz") as outer:
+        # First pass: locate transcript file
+        for m in outer.getmembers():
+            if m.isfile() and m.name.endswith("aishell_transcript_v0.8.txt"):
+                fobj = outer.extractfile(m)
+                if fobj is not None:
+                    for line in fobj.read().decode("utf-8", errors="ignore").splitlines():
+                        parts = line.strip().split(maxsplit=1)
+                        if len(parts) == 2:
+                            transcripts[parts[0]] = parts[1].replace(" ", "")
+                break
+        print(f"[prepare] AISHELL-1 full loaded {len(transcripts)} transcripts", flush=True)
+
+        # Second pass: extract ONLY train speaker tarballs (S0002..S0723, never dev/test!)
+        train_tars = [
+            m for m in outer.getmembers()
+            if m.isfile() and "/wav/S" in m.name and m.name.endswith(".tar.gz")
+        ]
+        # AISHELL-1 official train split has speakers S0002..S0723 (dev=S0724..S0763, test=S0764..S0916)
+        train_tars = [m for m in train_tars if Path(m.name).name[:5] <= "S0723"]
+        for idx_spk, m in enumerate(train_tars, start=1):
+            fobj = outer.extractfile(m)
+            if fobj is None:
+                continue
+            inner_bytes = fobj.read()
+            with tarfile.open(fileobj=io.BytesIO(inner_bytes), mode="r:gz") as inner:
+                for wm in inner.getmembers():
+                    if not wm.isfile() or not wm.name.lower().endswith(".wav"):
+                        continue
+                    # Enforce official train/ subfolder if present inside inner tar
+                    if "/dev/" in wm.name or "/test/" in wm.name:
+                        continue
+                    utt_id = Path(wm.name).stem
+                    raw_text = transcripts.get(utt_id, "").strip()
+                    norm_text = normalize_transcript(raw_text)
+                    if not norm_text:
+                        continue
+                    wf = inner.extractfile(wm)
+                    if wf is None:
+                        continue
+                    try:
+                        arr, orig_sr = sf.read(io.BytesIO(wf.read()), dtype="float32")
+                    except Exception:
+                        continue
+                    wav = _resample_if_needed(arr, int(orig_sr))
+                    dur = float(wav.size / SR)
+                    if dur < min_sec or dur > max_sec:
+                        continue
+                    rec_id = f"zh_aishell1_{utt_id}"
+                    out_p = _write_audio_compact(wav_dir / rec_id, wav, use_flac=use_flac)
+                    records.append(
+                        {
+                            "id": rec_id,
+                            "audio_path": str(out_p.relative_to(wav_dir.parent.parent)).replace("\\", "/"),
+                            "text": norm_text,
+                            "raw_text": raw_text,
+                            "duration_sec": round(dur, 3),
+                            "source_id": "aishell1_slr33",
+                            "split": "train",
+                            "category": "zh_aishell1",
+                            "terms": [],
+                        }
+                    )
+            if idx_spk == 1 or idx_spk % 40 == 0 or idx_spk == len(train_tars):
+                hrs = sum(r["duration_sec"] for r in records) / 3600.0
+                print(f"[prepare] AISHELL-1 full: {idx_spk}/{len(train_tars)} speakers ({len(records)} clips, {hrs:.1f}h)", flush=True)
+
+    if cleanup_tgz and tgz_path.is_file():
+        try:
+            tgz_path.unlink()
+        except OSError:
+            pass
+    return records
+
+
+def _export_aishell3_tgz(
+    wav_dir: Path,
+    tmp_dir: Path,
+    *,
+    use_flac: bool = True,
+    min_sec: float = 0.5,
+    max_sec: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Download & stream-extract Apache-2.0 AISHELL-3 train split (~65h, 63k clips)."""
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    tgz_path = _download_url_with_retry(
+        "https://us.openslr.org/resources/93/data_aishell3.tgz", tmp_dir / "data_aishell3.tgz"
+    )
+    records: list[dict[str, Any]] = []
+    transcripts: dict[str, str] = {}
+    with tarfile.open(tgz_path, "r:gz") as tf:
+        for m in tf.getmembers():
+            if m.isfile() and m.name.endswith("train/content.txt"):
+                fobj = tf.extractfile(m)
+                if fobj is not None:
+                    for line in fobj.read().decode("utf-8", errors="ignore").splitlines():
+                        parts = line.strip().split("\t")
+                        if len(parts) < 2:
+                            continue
+                        utt_id = Path(parts[0]).stem
+                        # Format: "汉 han4 字 zi4 ..." -> keep even tokens (Chinese characters)
+                        toks = parts[1].strip().split()
+                        chars = "".join(toks[0::2])
+                        transcripts[utt_id] = chars
+                break
+        print(f"[prepare] AISHELL-3 loaded {len(transcripts)} train transcripts", flush=True)
+
+        for m in tf.getmembers():
+            if not m.isfile() or "train/wav/" not in m.name or not m.name.lower().endswith(".wav"):
+                continue
+            utt_id = Path(m.name).stem
+            raw_text = transcripts.get(utt_id, "").strip()
+            norm_text = normalize_transcript(raw_text)
+            if not norm_text:
+                continue
+            fobj = tf.extractfile(m)
+            if fobj is None:
+                continue
+            try:
+                arr, orig_sr = sf.read(io.BytesIO(fobj.read()), dtype="float32")
+            except Exception:
+                continue
+            wav = _resample_if_needed(arr, int(orig_sr))
+            dur = float(wav.size / SR)
+            if dur < min_sec or dur > max_sec:
+                continue
+            rec_id = f"zh_aishell3_{utt_id}"
+            out_p = _write_audio_compact(wav_dir / rec_id, wav, use_flac=use_flac)
+            records.append(
+                {
+                    "id": rec_id,
+                    "audio_path": str(out_p.relative_to(wav_dir.parent.parent)).replace("\\", "/"),
+                    "text": norm_text,
+                    "raw_text": raw_text,
+                    "duration_sec": round(dur, 3),
+                    "source_id": "aishell3_slr93",
+                    "split": "train",
+                    "category": "zh_aishell3",
+                    "terms": [],
+                }
+            )
+            if len(records) % 10000 == 0:
+                hrs = sum(r["duration_sec"] for r in records) / 3600.0
+                print(f"[prepare] AISHELL-3 progress: {len(records)} clips ({hrs:.1f}h)", flush=True)
+    try:
+        tgz_path.unlink()
+    except OSError:
+        pass
+    print(f"[prepare] Exported {len(records)} clips from AISHELL-3 ({sum(r['duration_sec'] for r in records)/3600:.1f}h)", flush=True)
+    return records
+
+
 def _export_librispeech_parquet_shards(
     wav_dir: Path,
     *,
     num_shards: int = 2,
+    split_substr: str = "train.100",
     max_samples: int = 4000,
     min_sec: float = 0.5,
     max_sec: float = 15.0,
+    use_flac: bool = False,
+    cleanup_cache: bool = False,
+    id_prefix: str = "en_librispeech",
 ) -> list[dict[str, Any]]:
-    """Download resumable parquet shards of `openslr/librispeech_asr` (CC-BY-4.0) without full 100h download."""
+    """Download resumable parquet shards of `openslr/librispeech_asr` (CC-BY-4.0)."""
     import pyarrow.parquet as pq
 
     wav_dir.mkdir(parents=True, exist_ok=True)
     repo = "openslr/librispeech_asr"
     all_files = HfApi().list_repo_files(repo, repo_type="dataset")
-    shards = sorted(f for f in all_files if "train.100" in f and f.endswith(".parquet"))[:num_shards]
+    shards = sorted(f for f in all_files if split_substr in f and f.endswith(".parquet"))[:num_shards]
 
     records: list[dict[str, Any]] = []
     idx = 0
-    for rel in shards:
+    for s_idx, rel in enumerate(shards, start=1):
         if len(records) >= max_samples:
             break
         local_pq = _hf_download_retry(repo, rel)
@@ -345,14 +556,12 @@ def _export_librispeech_parquet_shards(
             if dur < min_sec or dur > max_sec:
                 continue
 
-            rec_id = f"en_librispeech_{idx:06d}"
-            wav_path = wav_dir / f"{rec_id}.wav"
-            if not wav_path.is_file():
-                sf.write(str(wav_path), wav, SR, subtype="PCM_16")
+            rec_id = f"{id_prefix}_{idx:06d}"
+            out_p = _write_audio_compact(wav_dir / rec_id, wav, use_flac=use_flac)
             records.append(
                 {
                     "id": rec_id,
-                    "audio_path": str(wav_path.relative_to(wav_dir.parent.parent)).replace("\\", "/"),
+                    "audio_path": str(out_p.relative_to(wav_dir.parent.parent)).replace("\\", "/"),
                     "text": norm_text,
                     "raw_text": raw_text.lower(),
                     "duration_sec": round(dur, 3),
@@ -362,7 +571,17 @@ def _export_librispeech_parquet_shards(
                     "terms": [],
                 }
             )
-    print(f"[prepare] Exported {len(records)} clips from LibriSpeech train.100 ({len(shards)} shards) -> {wav_dir}", flush=True)
+        if cleanup_cache:
+            try:
+                real_p = local_pq.resolve()
+                if real_p.is_file():
+                    real_p.unlink()
+            except OSError:
+                pass
+        if s_idx == 1 or s_idx % 8 == 0 or s_idx == len(shards):
+            hrs = sum(r["duration_sec"] for r in records) / 3600.0
+            print(f"[prepare] LibriSpeech ({split_substr}): {s_idx}/{len(shards)} shards ({len(records)} clips, {hrs:.1f}h)", flush=True)
+    print(f"[prepare] Exported {len(records)} clips from LibriSpeech {split_substr} ({len(shards)} shards) -> {wav_dir}", flush=True)
     return records
 
 
@@ -377,10 +596,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Prepare compliant public ASR train & eval manifests")
     parser.add_argument(
         "--preset",
-        choices=["licenses_only", "eval_only", "poc_fast", "nano_stage1", "poc_medium"],
+        choices=["licenses_only", "eval_only", "poc_fast", "nano_stage1", "nano_scale_700h", "poc_medium"],
         default="poc_fast",
         help="Dataset size preset (all Zero-SA / Zero-NC public multi-environment corpora)",
     )
+    parser.add_argument("--skip-aishell3", action="store_true", help="Skip AISHELL-3 in nano_scale_700h")
+    parser.add_argument("--ls360-shards", type=int, default=24, help="LibriSpeech train.360 shards (48=full 360h)")
+    parser.add_argument("--ls500-shards", type=int, default=24, help="LibriSpeech train.500 noisy shards (64=full 500h)")
     parser.add_argument(
         "--aishell1-speakers",
         type=int,
@@ -422,6 +644,67 @@ def main(argv: list[str] | None = None) -> int:
     train_records: list[dict[str, Any]] = []
     if args.preset == "eval_only":
         n_eval = args.eval_per_split
+    elif args.preset == "nano_scale_700h":
+        tmp_dir = out_dir / "_tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        # 1. Full AISHELL-1 train split (~150h, Apache-2.0)
+        train_records.extend(_export_aishell1_full_tgz(out_dir / "wavs" / "zh_aishell1", tmp_dir, use_flac=True))
+        # 2. AISHELL-3 train split (~65h, Apache-2.0)
+        if not args.skip_aishell3:
+            try:
+                train_records.extend(_export_aishell3_tgz(out_dir / "wavs" / "zh_aishell3", tmp_dir, use_flac=True))
+            except Exception as exc:
+                print(f"[prepare] WARN: AISHELL-3 download failed ({exc}); continuing without AISHELL-3", flush=True)
+        # 3. Google FLEURS zh + en (~20h, CC-BY-4.0)
+        train_records.extend(
+            _export_hf_split(
+                "google/fleurs", "cmn_hans_cn", "train",
+                source_id="google_fleurs", out_split="train", category="zh_fleurs",
+                wav_dir=out_dir / "wavs" / "fleurs_zh_train", text_field="transcription",
+                max_samples=3500, streaming=False,
+            )
+        )
+        train_records.extend(
+            _export_hf_split(
+                "google/fleurs", "en_us", "train",
+                source_id="google_fleurs", out_split="train", category="en_fleurs",
+                wav_dir=out_dir / "wavs" / "fleurs_en_train", text_field="transcription",
+                max_samples=3500, streaming=False,
+            )
+        )
+        # 4. LibriSpeech train.100 (100h clean) + train.360 (clean) + train.500 (noisy/accented!), CC-BY-4.0
+        train_records.extend(
+            _export_librispeech_parquet_shards(
+                out_dir / "wavs" / "librispeech_100",
+                num_shards=14, split_substr="train.100", max_samples=50000,
+                use_flac=True, cleanup_cache=True, id_prefix="en_ls100",
+            )
+        )
+        if args.ls360_shards > 0:
+            train_records.extend(
+                _export_librispeech_parquet_shards(
+                    out_dir / "wavs" / "librispeech_360",
+                    num_shards=args.ls360_shards, split_substr="train.360", max_samples=120000,
+                    use_flac=True, cleanup_cache=True, id_prefix="en_ls360",
+                )
+            )
+        if args.ls500_shards > 0:
+            train_records.extend(
+                _export_librispeech_parquet_shards(
+                    out_dir / "wavs" / "librispeech_500",
+                    num_shards=args.ls500_shards, split_substr="train.500", max_samples=120000,
+                    use_flac=True, cleanup_cache=True, id_prefix="en_ls500",
+                )
+            )
+
+        gate_res = assert_train_manifest_compliant(
+            train_records, require_snapshots=args.archive_licenses, max_synthetic_ratio=0.25
+        )
+        print(f"[compliance] PASS: {gate_res.checked_records} train records, sources={gate_res.sources_seen}", flush=True)
+        write_jsonl(out_dir / "train.jsonl", train_records)
+        total_tr_h = sum(r["duration_sec"] for r in train_records) / 3600.0
+        print(f"[done] Prepared {out_dir}: train={len(train_records)} ({total_tr_h:.2f}h)", flush=True)
+        return 0
     elif args.preset == "nano_stage1":
         n_eval = 100
         # 1. AISHELL-1 (Apache-2.0, Mandarin real speech)
