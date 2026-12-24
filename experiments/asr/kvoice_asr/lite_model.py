@@ -162,22 +162,29 @@ class MultiHeadedAttentionSANM(nn.Module):
         if mask is not None:
             fsmn_memory = fsmn_memory * mask.transpose(1, 2).to(fsmn_memory.dtype)
 
-        # Standard multi-head attention
+        # Standard multi-head attention (Flash/SDPA fast path during PyTorch training; explicit MatMul for ONNX export)
         q_h = q.view(B, T, self.h, self.d_k).transpose(1, 2)  # (B, H, T, d_k)
         k_h = k.view(B, T, self.h, self.d_k).transpose(1, 2)
         v_h = v.view(B, T, self.h, self.d_k).transpose(1, 2)
 
-        scores = torch.matmul(q_h * (self.d_k ** -0.5), k_h.transpose(-2, -1))
-        if mask is not None:
-            # mask is (B, 1, T) where True/1 = valid
-            key_mask = mask.unsqueeze(1) == 0  # (B, 1, 1, T)
-            scores = scores.masked_fill(key_mask, -1e4)
-            attn = torch.softmax(scores, dim=-1).masked_fill(key_mask, 0.0)
+        if not torch.onnx.is_in_onnx_export():
+            attn_mask = None
+            if mask is not None:
+                attn_mask = mask.unsqueeze(1).bool()  # (B, 1, 1, T) True=keep
+            dp = self.dropout.p if self.training else 0.0
+            att_out = F.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=attn_mask, dropout_p=dp)
+            att_out = att_out.transpose(1, 2).contiguous().view(B, T, self.n_feat)
         else:
-            attn = torch.softmax(scores, dim=-1)
-        attn = self.dropout(attn)
+            scores = torch.matmul(q_h * (self.d_k ** -0.5), k_h.transpose(-2, -1))
+            if mask is not None:
+                key_mask = mask.unsqueeze(1) == 0  # (B, 1, 1, T)
+                scores = scores.masked_fill(key_mask, -1e4)
+                attn = torch.softmax(scores, dim=-1).masked_fill(key_mask, 0.0)
+            else:
+                attn = torch.softmax(scores, dim=-1)
+            attn = self.dropout(attn)
+            att_out = torch.matmul(attn, v_h).transpose(1, 2).contiguous().view(B, T, self.n_feat)
 
-        att_out = torch.matmul(attn, v_h).transpose(1, 2).contiguous().view(B, T, self.n_feat)
         att_out = self.linear_out(att_out)
         return att_out + fsmn_memory
 
@@ -265,20 +272,27 @@ class SenseVoiceAudioEncoder(nn.Module):
         )
         self.tp_norm = nn.LayerNorm(output_size, eps=1e-5)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
-        # Exact SenseVoice scaling: sqrt(output_size) = sqrt(512) = 22.6274166
+    def forward_core(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Run frozen 50-layer core acoustic backbone (`encoders0` + `encoders` + `after_norm`)."""
         x = x * math.sqrt(float(self.output_size))
         x = self.embed(x)
         for layer in self.encoders0:
             x = layer(x, mask)
         for layer in self.encoders:
             x = layer(x, mask)
-        x = self.after_norm(x)
+        return self.after_norm(x)
+
+    def forward_tp(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Run top `tp_encoders` + `tp_norm`."""
         if len(self.tp_encoders) > 0:
             for layer in self.tp_encoders:
                 x = layer(x, mask)
             x = self.tp_norm(x)
         return x
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        x = self.forward_core(x, mask)
+        return self.forward_tp(x, mask)
 
 
 class CtcDecoderAttention(nn.Module):
@@ -298,15 +312,21 @@ class CtcDecoderAttention(nn.Module):
         q = self.linear_q(x).view(B, T, self.h, self.d_k).transpose(1, 2)
         k = self.linear_k(x).view(B, T, self.h, self.d_k).transpose(1, 2)
         v = self.linear_v(x).view(B, T, self.h, self.d_k).transpose(1, 2)
-        scores = torch.matmul(q, k.transpose(-2, -1)) * (self.d_k ** -0.5)
-        if mask is not None:
-            key_mask = mask.unsqueeze(1) == 0
-            scores = scores.masked_fill(key_mask, -1e4)
-            attn = torch.softmax(scores, dim=-1).masked_fill(key_mask, 0.0)
+        if not torch.onnx.is_in_onnx_export():
+            attn_mask = mask.unsqueeze(1).bool() if mask is not None else None
+            dp = self.dropout.p if self.training else 0.0
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dp)
+            out = out.transpose(1, 2).contiguous().view(B, T, self.d_model)
         else:
-            attn = torch.softmax(scores, dim=-1)
-        attn = self.dropout(attn)
-        out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, T, self.d_model)
+            scores = torch.matmul(q, k.transpose(-2, -1)) * (self.d_k ** -0.5)
+            if mask is not None:
+                key_mask = mask.unsqueeze(1) == 0
+                scores = scores.masked_fill(key_mask, -1e4)
+                attn = torch.softmax(scores, dim=-1).masked_fill(key_mask, 0.0)
+            else:
+                attn = torch.softmax(scores, dim=-1)
+            attn = self.dropout(attn)
+            out = torch.matmul(attn, v).transpose(1, 2).contiguous().view(B, T, self.d_model)
         return self.linear_out(out)
 
 
@@ -378,6 +398,23 @@ class KVoiceLiteCtcModel(nn.Module):
             dropout_rate=cfg.dropout_rate,
         )
         self.ctc = CtcHeadWrapper(cfg.d_model, cfg.vocab_size)
+
+    def forward_from_core(
+        self,
+        h_core: torch.Tensor,
+        lengths: torch.Tensor | None = None,
+        return_hidden: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        mask: torch.Tensor | None = None
+        if lengths is not None:
+            T = h_core.size(1)
+            mask = (torch.arange(T, device=h_core.device).unsqueeze(0) < lengths.unsqueeze(1)).unsqueeze(1)
+        enc_h = self.audio_encoder.forward_tp(h_core, mask)
+        dec_h = self.ctc_decoder(enc_h, mask)
+        logits = self.ctc(dec_h)
+        if return_hidden:
+            return logits, enc_h
+        return logits
 
     def forward(
         self,
