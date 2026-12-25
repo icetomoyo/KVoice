@@ -352,7 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--refiner-tokenizer", type=Path, default=None)
     parser.add_argument("--eval-manifest", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
-    parser.add_argument("--block-size", type=int, default=32)
+    parser.add_argument("--block-size", type=int, default=64, help="Encoder INT4 MatMulNBits block_size (64 for 70L=138MB, 32 for 58L=129MB)")
+    parser.add_argument("--refiner-block-size", type=int, default=32, help="Stage-2 Refiner INT4 block_size (32 -> 11.73 MB)")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--eval-limit", type=int, default=0)
     args = parser.parse_args(argv)
@@ -378,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
         ref_meta = ck2["ref_meta"]
         refiner = KVoiceAudioRefiner(AudioRefinerConfig(**ref_cfg_dict))
         refiner.load_state_dict(ck2["model"], strict=True)
-        ref_path, ref_mb = export_stage2_onnx(refiner, args.out_dir, block_size=args.block_size, accuracy_level=4)
+        ref_path, ref_mb = export_stage2_onnx(refiner, args.out_dir, block_size=args.refiner_block_size, accuracy_level=4)
         (args.out_dir / "refiner_meta.json").write_text(
             json.dumps({"config": ref_cfg_dict, "ref_meta": ref_meta}, indent=2), encoding="utf-8"
         )

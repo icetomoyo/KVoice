@@ -50,12 +50,18 @@ from kvoice_asr.lite_model import (  # noqa: E402
     set_fake_qat,
 )
 from prune_qwen3_asr import build_pruned_bpe_vocab  # noqa: E402
-from train_lite_stage1 import LengthBucketBatchSampler, _worker_init_fn  # noqa: E402
+from train_lite_stage1 import (  # noqa: E402
+    LengthBucketBatchSampler,
+    _worker_init_fn,
+    build_lossless_zhen_ctc_keep_ids,
+    ensure_funasr_base_files,
+)
+from compress_funasr_ctc_lite import load_b64_tokens  # noqa: E402
 
 
 def build_or_load_refiner_tokenizer(
     out_dir: Path,
-    source_model_id: str = "Qwen/Qwen3-ASR-0.6B",
+    source_model_id: str = "Qwen/Qwen3-ASR-0.6B-hf",
     target_vocab_size: int = 16384,
 ) -> tuple[HFTokenizer, dict[str, int]]:
     tok_path = out_dir / "refiner_tokenizer.json"
@@ -240,7 +246,39 @@ def evaluate_end_to_end_400(
     return {"stage1_itn": _pack(rep_s1), "stage2_refiner": _pack(rep_s2)}
 
 
-def load_stage1_from_checkpoint(ckpt_path: Path, device: torch.device) -> tuple[KVoiceLiteCtcModel, list[bytes], int, dict[str, Any]]:
+def load_stage1_from_checkpoint(
+    ckpt_path: Path,
+    device: torch.device,
+    base_dir: Path | None = None,
+    sim_int4_block: int = 0,
+) -> tuple[KVoiceLiteCtcModel, list[bytes], int, dict[str, Any]]:
+    if str(ckpt_path) == "funasr_70l_base":
+        cache_dir = base_dir or (ASR_DIR / "runs" / "lite_funasr_fp32_src")
+        pt_path, tok_path = ensure_funasr_base_files(cache_dir)
+        toks_full = load_b64_tokens(tok_path)
+        orig_blank = len(toks_full) - 1
+        keep_ids = build_lossless_zhen_ctc_keep_ids(toks_full, orig_blank)
+        pruned_toks = [toks_full[i] for i in keep_ids]
+        pruned_blank = keep_ids.index(orig_blank)
+        model = KVoiceLiteCtcModel.from_funasr_pt(pt_path, tp_layer_indices=range(20), keep_ctc_ids=keep_ids, dropout_rate=0.0)
+        vmeta = {
+            "keep_tp_layers": 20,
+            "tp_layer_indices": list(range(20)),
+            "vocab_size": len(keep_ids),
+            "blank_id": pruned_blank,
+            "keep_ctc_ids": keep_ids,
+            "tokens_b64": [base64.b64encode(b).decode("ascii") for b in pruned_toks],
+            "qat_block_size": sim_int4_block or 64,
+            "source": "funasr_70l_base",
+        }
+        model.to(device).eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        if sim_int4_block > 0:
+            n_q = set_fake_qat(model, bits=4, block_size=sim_int4_block, symmetric=True)
+            print(f"[stage2] Loaded UNPRUNED 70L Fun-ASR base with exact INT4 b{sim_int4_block} simulation ({n_q} layers)!", flush=True)
+        return model, pruned_toks, pruned_blank, vmeta
+
     ck = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     vmeta = ck["vocab_meta"]
     cfg = KVoiceLiteConfig(tp_blocks=int(vmeta["keep_tp_layers"]), vocab_size=int(vmeta["vocab_size"]), dropout_rate=0.0)
@@ -249,13 +287,18 @@ def load_stage1_from_checkpoint(ckpt_path: Path, device: torch.device) -> tuple[
     model.to(device).eval()
     for p in model.parameters():
         p.requires_grad_(False)
+    if sim_int4_block > 0:
+        n_q = set_fake_qat(model, bits=4, block_size=sim_int4_block, symmetric=True)
+        print(f"[stage2] Enabled Stage-1 INT4 b{sim_int4_block} simulation on {n_q} layers!", flush=True)
     toks = [base64.b64decode(s) for s in vmeta["tokens_b64"]]
     return model, toks, int(vmeta["blank_id"]), vmeta
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fast Stage-2 Trainer for KVoice-ASR-Lite-143M Audio-Conditioned Refiner")
-    parser.add_argument("--stage1-ckpt", type=Path, required=True)
+    parser.add_argument("--stage1-ckpt", type=Path, required=True, help="Stage-1 .pt path OR 'funasr_70l_base'")
+    parser.add_argument("--base-dir", type=Path, default=ASR_DIR / "runs" / "lite_funasr_fp32_src")
+    parser.add_argument("--stage1-sim-int4-block", type=int, default=64, help="Simulate INT4 block_size on frozen Stage-1 (0=FP32)")
     parser.add_argument("--train-manifest", type=Path, required=True)
     parser.add_argument("--eval-manifest", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True)
@@ -305,7 +348,15 @@ def main(argv: list[str] | None = None) -> int:
     gate = assert_train_manifest_compliant(train_rows, require_snapshots=not args.skip_compliance_snapshots, max_synthetic_ratio=0.25)
     print(f"[stage2-compliance] PASS: {gate.checked_records} clips | sources={gate.sources_seen}", flush=True)
 
-    stage1, ctc_toks, ctc_blank, s1_meta = load_stage1_from_checkpoint(args.stage1_ckpt, device)
+    stage1, ctc_toks, ctc_blank, s1_meta = load_stage1_from_checkpoint(
+        args.stage1_ckpt, device, base_dir=args.base_dir, sim_int4_block=args.stage1_sim_int4_block
+    )
+    if str(args.stage1_ckpt) == "funasr_70l_base":
+        # Save clean unpruned 70L checkpoint for export_lite_onnx.py
+        set_fake_qat(stage1, bits=0)
+        torch.save({"model": stage1.state_dict(), "vocab_meta": s1_meta}, str(args.out_dir / "stage1_70l_base.pt"))
+        if args.stage1_sim_int4_block > 0:
+            set_fake_qat(stage1, bits=4, block_size=args.stage1_sim_int4_block, symmetric=True)
     ref_tok, ref_meta = build_or_load_refiner_tokenizer(args.out_dir, target_vocab_size=args.vocab_size)
 
     eval_base = args.eval_manifest.parent
