@@ -49,7 +49,7 @@ from kvoice_asr.lite_model import (  # noqa: E402
     set_fake_qat,
 )
 from prune_qwen3_asr import build_pruned_bpe_vocab  # noqa: E402
-from train_lite_stage1 import LengthBucketBatchSampler  # noqa: E402
+from train_lite_stage1 import LengthBucketBatchSampler, _worker_init_fn  # noqa: E402
 
 
 def build_or_load_refiner_tokenizer(
@@ -366,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
             batch_sampler=sampler,
             num_workers=args.num_workers,
             collate_fn=stage2_collate_fn,
+            worker_init_fn=_worker_init_fn,
             pin_memory=(device.type == "cuda"),
             prefetch_factor=4 if args.num_workers > 0 else None,
         )
