@@ -399,20 +399,25 @@ def exact_subset_ctc_loss(
 
 
 def topk_sparse_kl_loss(
-    s_logits: torch.Tensor,
+    s_full_logp: torch.Tensor,
     t_logits: torch.Tensor,
     mask_f: torch.Tensor,
     temp: float = 2.0,
     topk: int = 64,
 ) -> torch.Tensor:
-    """Top-K sparse frame-level KL distillation: 608x less memory & 15x faster than dense 38,932-dim KL!"""
+    """Top-K sparse frame-level KL using student's exact full-vocab log_probs (zero subset re-norm bias!)."""
     with torch.no_grad():
         t_vals, t_idx = torch.topk(t_logits, k=min(topk, t_logits.size(-1)), dim=-1)
         t_prob = F.softmax(t_vals.float() / temp, dim=-1)
-    s_vals = torch.gather(s_logits, dim=-1, index=t_idx)
-    s_logp = F.log_softmax(s_vals.float() / temp, dim=-1)
-    kl_frame = F.kl_div(s_logp, t_prob, reduction="none").sum(dim=-1)  # (B, T)
-    return (kl_frame * mask_f).sum() / mask_f.sum().clamp(min=1.0) * (temp * temp)
+    # Use full-vocab log_softmax for T=1 stability, or temperature-scaled log_probs on top-K
+    if temp == 1.0:
+        s_logp = torch.gather(s_full_logp, dim=-1, index=t_idx)
+        kl_frame = F.kl_div(s_logp, t_prob, reduction="none").sum(dim=-1)
+        return (kl_frame * mask_f).sum() / mask_f.sum().clamp(min=1.0)
+    s_logp = torch.gather(s_full_logp, dim=-1, index=t_idx)
+    # Cross-entropy + teacher entropy with exact full-vocab student probabilities (temperature-smoothed teacher target)
+    kl_frame = -(t_prob * (s_logp - torch.log(t_prob.clamp(min=1e-9)))).sum(dim=-1)
+    return (kl_frame * mask_f).sum() / mask_f.sum().clamp(min=1.0)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -429,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--lr-phase1a", type=float, default=3e-4)
+    parser.add_argument("--lr-phase1a", type=float, default=1.5e-4)
     parser.add_argument("--lr-top-1b", type=float, default=8e-5)
     parser.add_argument("--lr-core-1b", type=float, default=1.2e-5)
     parser.add_argument("--qat-block-size", type=int, default=32)
@@ -518,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     train_base = args.train_manifest.parent
     durations = [float(r.get("duration_sec", 4.0)) for r in train_rows]
 
+    ctc_loss_fn = nn.CTCLoss(blank=pruned_blank, zero_infinity=True)
     best_mer = 999.0
     history: list[dict[str, Any]] = []
     global_step = 0
@@ -648,12 +654,13 @@ def main(argv: list[str] | None = None) -> int:
                         s_logits, s_hidden = student(x_aug, x_lens, return_hidden=True)
                 t_fwd = time.perf_counter() - t_s0
 
-                # 1. Exact Subset-Vocab CTC loss (155x smaller vocab inside CTCLoss, blank=0, int32!)
+                # 1. Exact full-vocab CTC loss (avoids cuDNN subset re-normalization bug; fast on real CUDA GPU!)
                 t_c0 = time.perf_counter()
-                loss_ctc = exact_subset_ctc_loss(s_logits, flat_t, x_lens, t_lens, pruned_blank)
+                s_full_logp = F.log_softmax(s_logits.float(), dim=-1)  # (B, T, V)
+                loss_ctc = ctc_loss_fn(s_full_logp.transpose(0, 1), flat_t, x_lens, t_lens)
 
-                # 2. Top-64 Sparse Frame-Level KL distillation (15x faster, 608x less memory!)
-                loss_kl = topk_sparse_kl_loss(s_logits, t_logits, mask_f, temp=args.kl_temp, topk=args.kl_topk)
+                # 2. Top-64 Sparse Frame-Level KL distillation using exact full-vocab s_full_logp!
+                loss_kl = topk_sparse_kl_loss(s_full_logp, t_logits, mask_f, temp=args.kl_temp, topk=args.kl_topk)
 
                 # 3. Acoustic hidden-state alignment Smooth-L1
                 mse_frame = F.smooth_l1_loss(s_hidden.float(), t_hidden.float(), reduction="none").mean(dim=-1)
