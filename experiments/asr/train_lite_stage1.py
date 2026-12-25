@@ -531,15 +531,19 @@ def main(argv: list[str] | None = None) -> int:
     resume_ckpt = args.out_dir / "latest_stage1.pt"
     start_phase = "1a"
     start_epoch = 0
+    ckpt_version = "v2_full_ctc"
     if resume_ckpt.is_file():
         ck = torch.load(str(resume_ckpt), map_location="cpu", weights_only=False)
-        student.load_state_dict(ck["model"])
-        best_mer = float(ck.get("best_mer", 999.0))
-        global_step = int(ck.get("global_step", 0))
-        start_phase = str(ck.get("next_phase", "1a"))
-        start_epoch = int(ck.get("next_epoch", 0))
-        history = list(ck.get("history", []))
-        print(f"[resume] Loaded {resume_ckpt} (step={global_step}, best_mer={best_mer*100:.2f}%, next={start_phase}/ep{start_epoch})", flush=True)
+        if ck.get("ckpt_version") != ckpt_version:
+            print(f"[resume] Ignoring legacy/diverged checkpoint {resume_ckpt} (version={ck.get('ckpt_version')!r} != {ckpt_version!r}); starting clean!", flush=True)
+        else:
+            student.load_state_dict(ck["model"])
+            best_mer = float(ck.get("best_mer", 999.0))
+            global_step = int(ck.get("global_step", 0))
+            start_phase = str(ck.get("next_phase", "1a"))
+            start_epoch = int(ck.get("next_epoch", 0))
+            history = list(ck.get("history", []))
+            print(f"[resume] Loaded {resume_ckpt} (step={global_step}, best_mer={best_mer*100:.2f}%, next={start_phase}/ep{start_epoch})", flush=True)
 
     def _run_phase(phase_name: str, num_epochs: int, enable_qat: bool) -> None:
         nonlocal global_step, best_mer
@@ -720,6 +724,7 @@ def main(argv: list[str] | None = None) -> int:
                     if args.save_every > 0 and global_step % args.save_every == 0:
                         torch.save(
                             {
+                                "ckpt_version": ckpt_version,
                                 "model": student.state_dict(),
                                 "vocab_meta": vocab_meta,
                                 "global_step": global_step,
@@ -752,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
             next_phase = "1b" if (phase_name == "1a" and ep + 1 >= num_epochs) else phase_name
             next_ep = 0 if next_phase != phase_name else ep + 1
             ck_payload = {
+                "ckpt_version": ckpt_version,
                 "model": student.state_dict(),
                 "vocab_meta": vocab_meta,
                 "global_step": global_step,
