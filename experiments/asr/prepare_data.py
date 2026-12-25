@@ -454,9 +454,22 @@ def _export_aishell3_tgz(
 ) -> list[dict[str, Any]]:
     """Download & stream-extract Apache-2.0 AISHELL-3 train split (~65h, 63k clips)."""
     wav_dir.mkdir(parents=True, exist_ok=True)
-    tgz_path = _download_url_with_retry(
-        "https://us.openslr.org/resources/93/data_aishell3.tgz", tmp_dir / "data_aishell3.tgz"
-    )
+    tgz_target = tmp_dir / "data_aishell3.tgz"
+    mirrors = [
+        "https://openslr.elda.org/resources/93/data_aishell3.tgz",
+        "https://openslr.magicdatatech.com/resources/93/data_aishell3.tgz",
+    ]
+    tgz_path: Path | None = None
+    last_exc: Exception | None = None
+    for url in mirrors:
+        try:
+            tgz_path = _download_url_with_retry(url, tgz_target, retries=2)
+            break
+        except Exception as exc:
+            last_exc = exc
+            print(f"[prepare] AISHELL-3 mirror failed ({url}): {exc}", flush=True)
+    if tgz_path is None:
+        raise RuntimeError(f"All AISHELL-3 mirrors failed: {last_exc}")
     records: list[dict[str, Any]] = []
     transcripts: dict[str, str] = {}
     with tarfile.open(tgz_path, "r:gz") as tf:
