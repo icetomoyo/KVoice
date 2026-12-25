@@ -46,6 +46,7 @@ from kvoice_asr.lite_model import (  # noqa: E402
     KVoiceAudioRefiner,
     KVoiceLiteConfig,
     KVoiceLiteCtcModel,
+    autotune_sanm_kernels,
     set_fake_qat,
 )
 from prune_qwen3_asr import build_pruned_bpe_vocab  # noqa: E402
@@ -283,10 +284,13 @@ def main(argv: list[str] | None = None) -> int:
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     use_amp = device.type == "cuda"
+    if device.type == "cuda":
+        autotune_sanm_kernels(device, amp_dtype)
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     train_rows = load_jsonl(args.train_manifest)

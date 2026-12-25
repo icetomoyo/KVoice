@@ -20,7 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import torch
 import torch.nn as nn
@@ -109,6 +109,97 @@ def set_fake_qat(
 # ---------------------------------------------------------------------------
 
 
+# Runtime kernel dispatch (autotuned once at GPU training startup; always uses standard ops on ONNX export!)
+_FSMN_MODE: str = "conv1d"  # "unfold" | "conv1d_fp32" | "conv2d" | "conv1d"
+_ATTN_MODE: str = "sdpa"    # "sdpa" | "matmul"
+
+
+def _run_fsmn_conv(v_pad: torch.Tensor, conv: nn.Conv1d) -> torch.Tensor:
+    """Execute depthwise FSMN conv using fastest verified kernel (avoids PyTorch BF16 cuDNN Conv1d 150x bug!)."""
+    if torch.onnx.is_in_onnx_export() or _FSMN_MODE == "conv1d":
+        return conv(v_pad)
+    w = conv.weight  # (C, 1, K)
+    if _FSMN_MODE == "unfold":
+        k = w.size(-1)
+        return (v_pad.unfold(2, k, 1) * w.to(v_pad.dtype).squeeze(1).unsqueeze(0).unsqueeze(2)).sum(dim=-1)
+    if _FSMN_MODE == "conv1d_fp32":
+        with torch.amp.autocast(device_type=v_pad.device.type, enabled=False):
+            return F.conv1d(v_pad.float(), w.float(), bias=None, stride=1, padding=0, groups=conv.groups).to(v_pad.dtype)
+    if _FSMN_MODE == "conv2d":
+        return F.conv2d(
+            v_pad.unsqueeze(2),
+            w.to(v_pad.dtype).unsqueeze(2),
+            bias=None,
+            stride=(1, 1),
+            padding=(0, 0),
+            groups=conv.groups,
+        ).squeeze(2)
+    return conv(v_pad)
+
+
+def autotune_sanm_kernels(device: torch.device, dtype: torch.dtype = torch.bfloat16) -> dict[str, Any]:
+    """Benchmark all 4 FSMN depthwise kernels + 2 attention kernels on target GPU (~0.5s) and pick fastest!"""
+    global _FSMN_MODE, _ATTN_MODE
+    if device.type != "cuda":
+        return {"fsmn_mode": _FSMN_MODE, "attn_mode": _ATTN_MODE}
+
+    import time
+
+    C, K, B, T = 512, 11, 12, 160
+    conv = nn.Conv1d(C, C, K, stride=1, padding=0, groups=C, bias=False).to(device)
+    fsmn_timings: dict[str, float] = {}
+    for mode in ("unfold", "conv1d_fp32", "conv2d", "conv1d"):
+        _FSMN_MODE = mode
+        # Warmup
+        for _ in range(3):
+            vp = torch.randn(B, C, T + K - 1, device=device, dtype=dtype, requires_grad=True)
+            with torch.amp.autocast(device_type="cuda", dtype=dtype):
+                y = _run_fsmn_conv(vp, conv)
+            y.sum().backward()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(15):
+            vp = torch.randn(B, C, T + K - 1, device=device, dtype=dtype, requires_grad=True)
+            with torch.amp.autocast(device_type="cuda", dtype=dtype):
+                y = _run_fsmn_conv(vp, conv)
+            y.sum().backward()
+        torch.cuda.synchronize()
+        fsmn_timings[mode] = round((time.perf_counter() - t0) * 1000.0 / 15.0, 3)
+    best_fsmn = min(fsmn_timings, key=lambda k: fsmn_timings[k])
+    _FSMN_MODE = best_fsmn
+
+    # Benchmark SDPA (additive mask) vs explicit matmul
+    attn_timings: dict[str, float] = {}
+    q = torch.randn(B, 4, T, 128, device=device, dtype=dtype, requires_grad=True)
+    k_t = torch.randn(B, 4, T, 128, device=device, dtype=dtype, requires_grad=True)
+    v_t = torch.randn(B, 4, T, 128, device=device, dtype=dtype, requires_grad=True)
+    m_add = torch.zeros(B, 1, 1, T, device=device, dtype=dtype)
+    for amode in ("sdpa", "matmul"):
+        for _ in range(3):
+            if amode == "sdpa":
+                out = F.scaled_dot_product_attention(q, k_t, v_t, attn_mask=m_add)
+            else:
+                sc = torch.matmul(q * (128 ** -0.5), k_t.transpose(-2, -1)) + m_add
+                out = torch.matmul(torch.softmax(sc, dim=-1), v_t)
+            out.sum().backward()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(15):
+            if amode == "sdpa":
+                out = F.scaled_dot_product_attention(q, k_t, v_t, attn_mask=m_add)
+            else:
+                sc = torch.matmul(q * (128 ** -0.5), k_t.transpose(-2, -1)) + m_add
+                out = torch.matmul(torch.softmax(sc, dim=-1), v_t)
+            out.sum().backward()
+        torch.cuda.synchronize()
+        attn_timings[amode] = round((time.perf_counter() - t0) * 1000.0 / 15.0, 3)
+    best_attn = min(attn_timings, key=lambda k: attn_timings[k])
+    _ATTN_MODE = best_attn
+    print(f"[autotune] FSMN (fwd+bwd ms/layer): {fsmn_timings} -> PICKED '{best_fsmn}'", flush=True)
+    print(f"[autotune] ATTN (fwd+bwd ms/layer): {attn_timings} -> PICKED '{best_attn}'", flush=True)
+    return {"fsmn_mode": best_fsmn, "fsmn_ms": fsmn_timings, "attn_mode": best_attn, "attn_ms": attn_timings}
+
+
 class SinusoidalPositionEncoder(nn.Module):
     """Exact 1-indexed sinusoidal positional encoder matching FunASR / SenseVoice."""
 
@@ -158,19 +249,24 @@ class MultiHeadedAttentionSANM(nn.Module):
             # mask: (B, 1, T) boolean or float (1=valid, 0=pad)
             v_conv = v_conv * mask.to(v_conv.dtype)
         v_pad = F.pad(v_conv, (self.pad_left, self.pad_right))
-        fsmn_memory = self.fsmn_block(v_pad).transpose(1, 2) + v
+        fsmn_memory = _run_fsmn_conv(v_pad, self.fsmn_block).transpose(1, 2) + v
         if mask is not None:
             fsmn_memory = fsmn_memory * mask.transpose(1, 2).to(fsmn_memory.dtype)
 
-        # Standard multi-head attention (Flash/SDPA fast path during PyTorch training; explicit MatMul for ONNX export)
+        # Standard multi-head attention (autotuned SDPA/matmul during training; explicit MatMul for ONNX export)
         q_h = q.view(B, T, self.h, self.d_k).transpose(1, 2)  # (B, H, T, d_k)
         k_h = k.view(B, T, self.h, self.d_k).transpose(1, 2)
         v_h = v.view(B, T, self.h, self.d_k).transpose(1, 2)
 
-        if not torch.onnx.is_in_onnx_export():
+        if not torch.onnx.is_in_onnx_export() and _ATTN_MODE == "sdpa":
             attn_mask = None
             if mask is not None:
-                attn_mask = mask.unsqueeze(1).bool()  # (B, 1, 1, T) True=keep
+                # Additive float mask in q_h.dtype avoids bool-mask SDPA slow fallbacks
+                attn_mask = torch.where(
+                    mask.unsqueeze(1).bool(),
+                    torch.zeros(1, device=q_h.device, dtype=q_h.dtype),
+                    torch.full((1,), -1e4, device=q_h.device, dtype=q_h.dtype),
+                )
             dp = self.dropout.p if self.training else 0.0
             att_out = F.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=attn_mask, dropout_p=dp)
             att_out = att_out.transpose(1, 2).contiguous().view(B, T, self.n_feat)
@@ -312,8 +408,14 @@ class CtcDecoderAttention(nn.Module):
         q = self.linear_q(x).view(B, T, self.h, self.d_k).transpose(1, 2)
         k = self.linear_k(x).view(B, T, self.h, self.d_k).transpose(1, 2)
         v = self.linear_v(x).view(B, T, self.h, self.d_k).transpose(1, 2)
-        if not torch.onnx.is_in_onnx_export():
-            attn_mask = mask.unsqueeze(1).bool() if mask is not None else None
+        if not torch.onnx.is_in_onnx_export() and _ATTN_MODE == "sdpa":
+            attn_mask = None
+            if mask is not None:
+                attn_mask = torch.where(
+                    mask.unsqueeze(1).bool(),
+                    torch.zeros(1, device=q.device, dtype=q.dtype),
+                    torch.full((1,), -1e4, device=q.device, dtype=q.dtype),
+                )
             dp = self.dropout.p if self.training else 0.0
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=dp)
             out = out.transpose(1, 2).contiguous().view(B, T, self.d_model)

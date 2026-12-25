@@ -48,7 +48,7 @@ from compress_funasr_ctc_lite import (  # noqa: E402
 )
 from kvoice_asr.data import assert_train_manifest_compliant, load_jsonl, read_audio_16k_mono  # noqa: E402
 from kvoice_asr.features import SR  # noqa: E402
-from kvoice_asr.lite_model import KVoiceLiteCtcModel, set_fake_qat  # noqa: E402
+from kvoice_asr.lite_model import KVoiceLiteCtcModel, autotune_sanm_kernels, set_fake_qat  # noqa: E402
 
 
 def uniform_tp_indices(total: int = 20, keep: int = 8) -> list[int]:
@@ -452,10 +452,13 @@ def main(argv: list[str] | None = None) -> int:
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
     use_amp = device.type == "cuda"
+    if device.type == "cuda":
+        autotune_sanm_kernels(device, amp_dtype)
     print(
         f"[stage1-fast] Device={device} | AMP={use_amp} ({amp_dtype}) | keep_tp={args.keep_tp_layers} ({50+args.keep_tp_layers}L) | "
         f"topK_KL={args.kl_topk} | workers={args.num_workers}",
