@@ -443,8 +443,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--save-every", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--require-cuda", action="store_true", help="Fail fast if CUDA GPU is not visible")
     parser.add_argument("--skip-compliance-snapshots", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.require_cuda and not torch.cuda.is_available():
+        raise RuntimeError(
+            f"--require-cuda set but torch.cuda.is_available() is False! "
+            f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r}"
+        )
 
     rng = random.Random(args.seed)
     torch.manual_seed(args.seed)
