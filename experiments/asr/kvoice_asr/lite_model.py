@@ -636,6 +636,30 @@ class AudioRefinerConfig:
     bos_id: int = 1
     eos_id: int = 2
     sep_id: int = 3
+    use_rope: bool = True
+    rope_theta: float = 10000.0
+
+
+def _build_rope_tables(max_seq_len: int, head_dim: int, theta: float = 10000.0) -> tuple[torch.Tensor, torch.Tensor]:
+    """Precompute ONNX-friendly real-valued RoPE cos/sin tables of shape (max_seq_len, head_dim // 2)."""
+    half = head_dim // 2
+    inv_freq = 1.0 / (theta ** (torch.arange(0, half, dtype=torch.float32) / float(half)))
+    positions = torch.arange(max_seq_len, dtype=torch.float32)
+    freqs = torch.outer(positions, inv_freq)
+    return torch.cos(freqs), torch.sin(freqs)
+
+
+def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply rotary position embedding using pure opset-17 real ops (zero complex tensors).
+
+    x: (B, H, T, D), cos/sin: (1, 1, T, D // 2)
+    """
+    half = x.size(-1) // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    cos_t = cos.to(dtype=x.dtype)
+    sin_t = sin.to(dtype=x.dtype)
+    return torch.cat([x1 * cos_t - x2 * sin_t, x2 * cos_t + x1 * sin_t], dim=-1)
 
 
 class RMSNorm(nn.Module):
@@ -662,7 +686,7 @@ class SwiGLU(nn.Module):
 
 
 class RefinerDecoderLayer(nn.Module):
-    """Causal Self-Attention + Audio Cross-Attention + SwiGLU FFN with explicit KV-cache support."""
+    """Causal Self-Attention (with RoPE) + Audio Cross-Attention + SwiGLU FFN with explicit KV-cache support."""
 
     def __init__(self, cfg: AudioRefinerConfig) -> None:
         super().__init__()
@@ -694,14 +718,19 @@ class RefinerDecoderLayer(nn.Module):
         audio_mask: torch.Tensor | None = None,
         past_kv: tuple[torch.Tensor, torch.Tensor] | None = None,
         causal_mask: torch.Tensor | None = None,
+        rope_cos: torch.Tensor | None = None,
+        rope_sin: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         B, T, _ = x.shape
 
-        # 1. Causal Self-Attention (with optional KV cache)
+        # 1. Causal Self-Attention (with RoPE applied before KV cache concat!)
         h = self.norm_self(x)
         q = self.self_q(h).view(B, T, self.h, self.d_k).transpose(1, 2)
         k = self.self_k(h).view(B, T, self.h, self.d_k).transpose(1, 2)
         v = self.self_v(h).view(B, T, self.h, self.d_k).transpose(1, 2)
+        if rope_cos is not None and rope_sin is not None:
+            q = _apply_rope(q, rope_cos, rope_sin)
+            k = _apply_rope(k, rope_cos, rope_sin)
         if past_kv is not None:
             k = torch.cat([past_kv[0], k], dim=2)
             v = torch.cat([past_kv[1], v], dim=2)
@@ -738,7 +767,7 @@ class RefinerDecoderLayer(nn.Module):
 
 
 class KVoiceAudioRefiner(nn.Module):
-    """Stage-2 Audio-Conditioned Deliberation Refiner (~21.4M params -> ~14-16 MB INT4 b32).
+    """Stage-2 Audio-Conditioned Deliberation Refiner (~10.9 MB INT4 b32 with RoPE + tied lm_head/embed).
 
     Input sequence during training & inference:
       [BOS] <optional hotwords> [SEP] <CTC draft tokens> [SEP] <target clean ITN/punctuated tokens> [EOS]
@@ -749,7 +778,13 @@ class KVoiceAudioRefiner(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.d_model)
-        self.pos_embed = nn.Embedding(cfg.max_seq_len, cfg.d_model)
+        if cfg.use_rope:
+            self.pos_embed = None
+            cos_t, sin_t = _build_rope_tables(cfg.max_seq_len, cfg.d_model // cfg.n_heads, theta=cfg.rope_theta)
+            self.register_buffer("rope_cos", cos_t, persistent=False)
+            self.register_buffer("rope_sin", sin_t, persistent=False)
+        else:
+            self.pos_embed = nn.Embedding(cfg.max_seq_len, cfg.d_model)
         self.audio_proj = nn.Sequential(
             QatLinear(cfg.audio_dim, cfg.d_model),
             RMSNorm(cfg.d_model),
@@ -759,6 +794,30 @@ class KVoiceAudioRefiner(nn.Module):
         # Weight-tied output head (saves 6.3M params / ~4 MB on disk!)
         self.lm_head = QatLinear(cfg.d_model, cfg.vocab_size, bias=False)
         self.lm_head.weight = self.embed_tokens.weight
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """GPT-2/Qwen-style std=0.02 init (prevents tied lm_head std=1.0 self-echo logit explosion!)."""
+        std = 0.02
+        resid_std = std / math.sqrt(2.0 * max(1, self.cfg.n_layers))
+        nn.init.normal_(self.embed_tokens.weight, mean=0.0, std=std)
+        if self.pos_embed is not None:
+            nn.init.normal_(self.pos_embed.weight, mean=0.0, std=std)
+        for name, m in self.named_modules():
+            if isinstance(m, (nn.Linear, QatLinear)):
+                if m is self.lm_head:
+                    continue  # tied to embed_tokens.weight
+                is_resid = name.endswith(("self_o", "cross_o", "w_down"))
+                nn.init.normal_(m.weight, mean=0.0, std=resid_std if is_resid else std)
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+
+    def _get_rope(self, pos: torch.Tensor) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if not self.cfg.use_rope:
+            return None, None
+        cos = self.rope_cos[pos].unsqueeze(1)  # (1, 1, T, d_k//2)
+        sin = self.rope_sin[pos].unsqueeze(1)
+        return cos, sin
 
     def forward(
         self,
@@ -768,7 +827,10 @@ class KVoiceAudioRefiner(nn.Module):
     ) -> torch.Tensor:
         B, T = input_ids.shape
         pos = torch.arange(T, device=input_ids.device).unsqueeze(0)
-        x = self.embed_tokens(input_ids) + self.pos_embed(pos)
+        x = self.embed_tokens(input_ids)
+        if self.pos_embed is not None:
+            x = x + self.pos_embed(pos)
+        rope_cos, rope_sin = self._get_rope(pos)
         audio_mem = self.audio_proj(audio_hidden)
 
         audio_mask: torch.Tensor | None = None
@@ -780,7 +842,16 @@ class KVoiceAudioRefiner(nn.Module):
         causal_mask = torch.triu(causal_mask, diagonal=1).unsqueeze(0).unsqueeze(0)
 
         for layer in self.layers:
-            x, _ = layer(x, audio_kv=None, audio_mem=audio_mem, audio_mask=audio_mask, past_kv=None, causal_mask=causal_mask)
+            x, _ = layer(
+                x,
+                audio_kv=None,
+                audio_mem=audio_mem,
+                audio_mask=audio_mask,
+                past_kv=None,
+                causal_mask=causal_mask,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+            )
         x = self.norm_out(x)
         return self.lm_head(x)
 
@@ -795,7 +866,10 @@ class KVoiceAudioRefiner(nn.Module):
         """ONNX-friendly KV-cache step (supports both prefill T>1 and decode T=1)."""
         B, T = input_ids.shape
         pos = pos_offset.view(1, 1) + torch.arange(T, device=input_ids.device).unsqueeze(0)
-        x = self.embed_tokens(input_ids) + self.pos_embed(pos)
+        x = self.embed_tokens(input_ids)
+        if self.pos_embed is not None:
+            x = x + self.pos_embed(pos)
+        rope_cos, rope_sin = self._get_rope(pos)
         audio_mem = self.audio_proj(audio_hidden)
 
         past_len = past_k.size(3)
@@ -811,7 +885,16 @@ class KVoiceAudioRefiner(nn.Module):
         for idx, layer in enumerate(self.layers):
             pk = past_k[idx]
             pv = past_v[idx]
-            x, (nk, nv) = layer(x, audio_kv=None, audio_mem=audio_mem, audio_mask=None, past_kv=(pk, pv), causal_mask=causal_mask)
+            x, (nk, nv) = layer(
+                x,
+                audio_kv=None,
+                audio_mem=audio_mem,
+                audio_mask=None,
+                past_kv=(pk, pv),
+                causal_mask=causal_mask,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
+            )
             new_ks.append(nk)
             new_vs.append(nv)
 

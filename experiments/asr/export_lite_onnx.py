@@ -72,7 +72,10 @@ class RefinerOnnxKvWrapper(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         B, T, _ = inputs_embeds.shape
         pos = pos_offset.view(1, 1) + torch.arange(T, device=inputs_embeds.device).unsqueeze(0)
-        x = inputs_embeds + self.refiner.pos_embed(pos)
+        x = inputs_embeds
+        if self.refiner.pos_embed is not None:
+            x = x + self.refiner.pos_embed(pos)
+        rope_cos, rope_sin = self.refiner._get_rope(pos)
         audio_mem = self.refiner.audio_proj(audio_hidden)
 
         past_len = past_k.size(3)
@@ -95,6 +98,8 @@ class RefinerOnnxKvWrapper(nn.Module):
                 audio_mask=None,
                 past_kv=(past_k[idx], past_v[idx]),
                 causal_mask=causal_mask,
+                rope_cos=rope_cos,
+                rope_sin=rope_sin,
             )
             new_ks.append(nk)
             new_vs.append(nv)

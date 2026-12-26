@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Stage-2 Trainer for `KVoice-ASR-Lite-143M`: ~11.7 MB Audio-Conditioned 4L Deliberation/ITN/Hotword Refiner.
+"""Stage-2 v2 Trainer for `KVoice-ASR-Lite-149M`: ~10.9 MB RoPE + Qwen-SVD Audio-Conditioned Refiner.
 
-High-throughput GPU version using length-bucketed `DataLoader(num_workers=4, pin_memory=True)` + Flash/SDPA:
-  - Runs frozen Stage-1 (`best_stage1.pt`) on-the-fly in BF16 to obtain BOTH `audio_hidden_2x` and real CTC drafts.
-  - Conditions a compact 4L Transformer Decoder (`d_model=384, n_heads=6, d_ff=1536, V=16,384`, tied embed/lm_head)
-    on `[BOS] <optional hotwords> [SEP] <CTC draft> [SEP] <1.7B clean target> [EOS]`.
-  - Enables symmetric 4-bit `b32` Fake-QAT in final 35% of steps so INT4 ONNX export is lossless!
+20x-faster GPU training architecture:
+  - Pass 0 (~5 min on L4): Runs frozen Stage-1 (`best_stage1.pt` or `funasr_70l_base`, with exact INT4 b64
+    simulation) ONCE over all 50k train clips + 400 eval clips, caching `(audio_hidden_2x_fp16, draft_ids,
+    target_ids)` in RAM (~2.1 GB). Frees Stage-1 from VRAM afterwards!
+  - Pass 1 (~10 min for 18 epochs on L4!): Trains the ~10.9 MB 4L RoPE Audio-Refiner (`d=384, h=6, V=16,320`,
+    initialized with `std=0.02` + Apache-2.0 `Qwen3-ASR-0.6B-hf` SVD embeddings) with fresh per-epoch audio
+    feature SpecAugment + CTC draft perturbation + random hotwords + Fake-QAT `b32` in final 30% of steps!
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import argparse
 import base64
 import json
 import math
+import os
 import random
 import re
 import sys
@@ -39,7 +42,7 @@ for p in (ASR_DIR, BENCH_DIR):
 
 import score_asr  # noqa: E402
 from bench_funasr_fp32_direct import apply_bilingual_itn  # noqa: E402
-from compress_funasr_ctc_lite import decode_ctc_ids, extract_kaldi_lfr  # noqa: E402
+from compress_funasr_ctc_lite import decode_ctc_ids, extract_kaldi_lfr, load_b64_tokens  # noqa: E402
 from kvoice_asr.data import assert_train_manifest_compliant, load_jsonl, read_audio_16k_mono  # noqa: E402
 from kvoice_asr.lite_model import (  # noqa: E402
     AudioRefinerConfig,
@@ -56,18 +59,19 @@ from train_lite_stage1 import (  # noqa: E402
     build_lossless_zhen_ctc_keep_ids,
     ensure_funasr_base_files,
 )
-from compress_funasr_ctc_lite import load_b64_tokens  # noqa: E402
 
 
 def build_or_load_refiner_tokenizer(
     out_dir: Path,
     source_model_id: str = "Qwen/Qwen3-ASR-0.6B-hf",
     target_vocab_size: int = 16384,
-) -> tuple[HFTokenizer, dict[str, int]]:
+) -> tuple[HFTokenizer, dict[str, Any]]:
     tok_path = out_dir / "refiner_tokenizer.json"
     meta_path = out_dir / "refiner_tokenizer_meta.json"
     if tok_path.is_file() and meta_path.is_file():
-        return HFTokenizer.from_file(str(tok_path)), json.loads(meta_path.read_text(encoding="utf-8"))
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if "kept_old_ids" in meta:
+            return HFTokenizer.from_file(str(tok_path)), meta
 
     print(f"[stage2-tok] Building {target_vocab_size}-token lossless ZH/EN/punct/digit BPE from {source_model_id}...", flush=True)
     base_tok = AutoTokenizer.from_pretrained(source_model_id)
@@ -86,9 +90,83 @@ def build_or_load_refiner_tokenizer(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     tok_path.write_text(json.dumps(new_tj, ensure_ascii=False), encoding="utf-8")
-    meta = {"vocab_size": len(vocab), "pad_id": pad_id, "bos_id": bos_id, "eos_id": eos_id, "sep_id": sep_id}
+    meta = {
+        "vocab_size": len(vocab),
+        "pad_id": pad_id,
+        "bos_id": bos_id,
+        "eos_id": eos_id,
+        "sep_id": sep_id,
+        "source_model_id": source_model_id,
+        "kept_old_ids": [int(i) for i in kept_old_ids],
+    }
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return HFTokenizer.from_file(str(tok_path)), meta
+
+
+def init_embed_from_qwen_svd(
+    refiner: KVoiceAudioRefiner,
+    kept_old_ids: list[int],
+    source_model_id: str = "Qwen/Qwen3-ASR-0.6B-hf",
+    target_std: float = 0.02,
+) -> bool:
+    """Initialize tied `embed_tokens` from Apache-2.0 Qwen3-ASR-0.6B-hf embeddings via truncated SVD."""
+    if not kept_old_ids:
+        return False
+    try:
+        from safetensors import safe_open
+
+        st_path: Path | None = None
+        for fname in ("model.safetensors", "model-00001-of-00002.safetensors"):
+            try:
+                st_path = Path(hf_hub_download(source_model_id, fname))
+                break
+            except Exception:
+                continue
+        if st_path is None:
+            idx_path = Path(hf_hub_download(source_model_id, "model.safetensors.index.json"))
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
+            wmap = idx_data.get("weight_map", {})
+            for k in ("thinker.model.embed_tokens.weight", "model.embed_tokens.weight", "embed_tokens.weight"):
+                if k in wmap:
+                    st_path = Path(hf_hub_download(source_model_id, wmap[k]))
+                    break
+        if st_path is None:
+            print("[stage2-svd] Could not locate safetensors embed_tokens; keeping std=0.02 random init.", flush=True)
+            return False
+
+        emb_w: torch.Tensor | None = None
+        with safe_open(str(st_path), framework="pt", device="cpu") as f:
+            for k in ("thinker.model.embed_tokens.weight", "model.embed_tokens.weight", "embed_tokens.weight"):
+                if k in f.keys():
+                    emb_w = f.get_tensor(k).float()
+                    break
+        if emb_w is None:
+            print("[stage2-svd] embed_tokens key not found in safetensors; keeping std=0.02 random init.", flush=True)
+            return False
+
+        idx_t = torch.tensor(kept_old_ids, dtype=torch.long)
+        sub = emb_w.index_select(0, idx_t)  # (V_kept, D_src)
+        sub = sub - sub.mean(dim=0, keepdim=True)
+        d_out = refiner.cfg.d_model
+        # Fast randomized/exact SVD projection -> (V_kept, d_model)
+        u, s, _ = torch.linalg.svd(sub, full_matrices=False)
+        proj = u[:, :d_out] * s[:d_out].unsqueeze(0)
+        cur_std = float(proj.std().item())
+        if cur_std > 1e-6:
+            proj = proj * (target_std / cur_std)
+
+        with torch.no_grad():
+            n_copy = min(proj.size(0), refiner.embed_tokens.weight.size(0))
+            refiner.embed_tokens.weight[:n_copy].copy_(proj[:n_copy].to(refiner.embed_tokens.weight.device))
+        print(
+            f"[stage2-svd] Initialized {n_copy} bilingual embeddings from {source_model_id} "
+            f"({sub.shape[1]}->{d_out}, std={float(refiner.embed_tokens.weight.std().item()):.4f})!",
+            flush=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"[stage2-svd] WARN: SVD init skipped ({exc}); keeping clean std=0.02 init.", flush=True)
+        return False
 
 
 def pool_audio_hidden_2x(enc_h: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -199,51 +277,190 @@ def greedy_decode_refiner(
 
 
 @torch.no_grad()
-def evaluate_end_to_end_400(
+def pre_extract_eval_400(
     stage1: KVoiceLiteCtcModel,
-    refiner: KVoiceAudioRefiner,
-    eval_items: list[tuple[dict[str, Any], np.ndarray]],
     eval_rows: list[dict[str, Any]],
+    eval_base: Path,
     ctc_toks: list[bytes],
     ctc_blank: int,
     ref_tok: HFTokenizer,
-    ref_meta: dict[str, int],
     device: torch.device,
-) -> dict[str, Any]:
+) -> tuple[list[tuple[dict[str, Any], torch.Tensor, str, list[int]]], dict[str, float]]:
+    """Run frozen Stage-1 ONCE on 400 eval clips -> cached `(row, audio_2x_fp32_cpu, draft_raw, draft_ids)` + Stage-1 score."""
     stage1.eval()
-    refiner.eval()
+    cached: list[tuple[dict[str, Any], torch.Tensor, str, list[int]]] = []
     preds_s1: dict[str, dict[str, str]] = {}
-    preds_s2: dict[str, dict[str, str]] = {}
-
-    bos_id, eos_id, sep_id = ref_meta["bos_id"], ref_meta["eos_id"], ref_meta["sep_id"]
-    for r, lfr_np in eval_items:
+    for r in eval_rows:
+        lfr_np = extract_kaldi_lfr(read_audio_16k_mono(resolve_audio(eval_base, r["audio_path"])))[0]
         lfr = torch.from_numpy(lfr_np[None, :, :]).to(device)
         lens = torch.tensor([lfr.size(1)], dtype=torch.long, device=device)
         logits, enc_h = stage1(lfr, lens, return_hidden=True)
         draft_raw = decode_ctc_ids(logits[0].argmax(-1).cpu().tolist(), ctc_toks, ctc_blank)
         preds_s1[r["id"]] = {"id": r["id"], "hyp": apply_bilingual_itn(draft_raw)}
-
-        audio_2x, _ = pool_audio_hidden_2x(enc_h, lens)
+        audio_2x, _ = pool_audio_hidden_2x(enc_h.float(), lens)
         draft_ids = ref_tok.encode(draft_raw).ids[:192]
+        cached.append((r, audio_2x.cpu(), draft_raw, draft_ids))
+
+    rep_s1 = score_asr.score_predictions(eval_rows, preds_s1)
+    pc = rep_s1["per_category"]
+    s1_metrics = {
+        "overall_mer": round(rep_s1["overall"]["mer"], 4),
+        "ascend_mer": round(pc["eval_ascend_cs"]["mer"], 4),
+        "fleurs_zh_mer": round(pc["eval_fleurs_zh"]["mer"], 4),
+        "fleurs_en_mer": round(pc["eval_fleurs_en"]["mer"], 4),
+        "libri_other_mer": round(pc["eval_librispeech_other"]["mer"], 4),
+    }
+    return cached, s1_metrics
+
+
+@torch.no_grad()
+def evaluate_cached_refiner_400(
+    refiner: KVoiceAudioRefiner,
+    eval_cached: list[tuple[dict[str, Any], torch.Tensor, str, list[int]]],
+    eval_rows: list[dict[str, Any]],
+    ref_tok: HFTokenizer,
+    ref_meta: dict[str, Any],
+    device: torch.device,
+) -> tuple[dict[str, float], list[tuple[str, str, str]]]:
+    refiner.eval()
+    preds_s2: dict[str, dict[str, str]] = {}
+    samples: list[tuple[str, str, str]] = []
+    bos_id, eos_id, sep_id = int(ref_meta["bos_id"]), int(ref_meta["eos_id"]), int(ref_meta["sep_id"])
+
+    for idx, (r, audio_2x_cpu, draft_raw, draft_ids) in enumerate(eval_cached):
+        audio_2x = audio_2x_cpu.to(device)
         prompt_ids = [bos_id, sep_id] + draft_ids + [sep_id]
         max_new = min(160, max(24, int(len(draft_ids) * 1.6) + 20))
         gen_ids = greedy_decode_refiner(refiner, audio_2x, prompt_ids, eos_id, max_new_tokens=max_new)
-        preds_s2[r["id"]] = {"id": r["id"], "hyp": ref_tok.decode(gen_ids, skip_special_tokens=True).strip()}
+        hyp = ref_tok.decode(gen_ids, skip_special_tokens=True).strip()
+        preds_s2[r["id"]] = {"id": r["id"], "hyp": hyp}
+        if idx in (0, 100, 200, 300):
+            samples.append((draft_raw, hyp, str(r.get("text", ""))))
 
-    rep_s1 = score_asr.score_predictions(eval_rows, preds_s1)
     rep_s2 = score_asr.score_predictions(eval_rows, preds_s2)
+    pc = rep_s2["per_category"]
+    metrics = {
+        "overall_mer": round(rep_s2["overall"]["mer"], 4),
+        "ascend_mer": round(pc["eval_ascend_cs"]["mer"], 4),
+        "fleurs_zh_mer": round(pc["eval_fleurs_zh"]["mer"], 4),
+        "fleurs_en_mer": round(pc["eval_fleurs_en"]["mer"], 4),
+        "libri_other_mer": round(pc["eval_librispeech_other"]["mer"], 4),
+    }
+    return metrics, samples
 
-    def _pack(rep: dict[str, Any]) -> dict[str, float]:
-        pc = rep["per_category"]
-        return {
-            "overall_mer": round(rep["overall"]["mer"], 4),
-            "ascend_mer": round(pc["eval_ascend_cs"]["mer"], 4),
-            "fleurs_zh_mer": round(pc["eval_fleurs_zh"]["mer"], 4),
-            "fleurs_en_mer": round(pc["eval_fleurs_en"]["mer"], 4),
-            "libri_other_mer": round(pc["eval_librispeech_other"]["mer"], 4),
-        }
 
-    return {"stage1_itn": _pack(rep_s1), "stage2_refiner": _pack(rep_s2)}
+@torch.no_grad()
+def pre_extract_train_cache(
+    stage1: KVoiceLiteCtcModel,
+    train_rows: list[dict[str, Any]],
+    train_base: Path,
+    ctc_toks: list[bytes],
+    ctc_blank: int,
+    ref_tok: HFTokenizer,
+    device: torch.device,
+    amp_dtype: torch.dtype,
+    use_amp: bool,
+    batch_size: int = 32,
+    num_workers: int = 4,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Run frozen Stage-1 ONCE over all training clips -> RAM list of FP16 audio features + pre-tokenized draft/target IDs (~2.1 GB)."""
+    stage1.eval()
+    durations = [float(r.get("duration_sec", 4.0)) for r in train_rows]
+    ds = Stage2LfrDataset(train_rows, train_base)
+    sampler = LengthBucketBatchSampler(durations, batch_size, seed=seed)
+    sampler.set_epoch(0)
+    loader = DataLoader(
+        ds,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        collate_fn=stage2_collate_fn,
+        worker_init_fn=_worker_init_fn,
+        pin_memory=(device.type == "cuda"),
+        prefetch_factor=4 if num_workers > 0 else None,
+    )
+
+    cached: list[dict[str, Any]] = []
+    t0 = time.perf_counter()
+    total_frames = 0
+    for step, packed in enumerate(loader, start=1):
+        if packed is None:
+            continue
+        x, x_lens, targets_txt = packed
+        x = x.to(device, non_blocking=True)
+        x_lens = x_lens.to(device, non_blocking=True)
+        with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+            s1_logits, s1_h = stage1(x, x_lens, return_hidden=True)
+        audio_2x, audio_lens = pool_audio_hidden_2x(s1_h.float(), x_lens)
+        audio_cpu = audio_2x.to(torch.float16).cpu()
+        alens_cpu = audio_lens.cpu().tolist()
+        top1 = s1_logits.argmax(dim=-1).cpu().tolist()
+        xlens_cpu = x_lens.cpu().tolist()
+
+        for bi in range(len(targets_txt)):
+            tgt_str = targets_txt[bi]
+            tgt_ids = ref_tok.encode(tgt_str).ids[:192]
+            if not tgt_ids:
+                continue
+            draft_str = decode_ctc_ids(top1[bi][: xlens_cpu[bi]], ctc_toks, ctc_blank)
+            draft_ids = ref_tok.encode(draft_str).ids[:192]
+            ta = int(alens_cpu[bi])
+            ah = audio_cpu[bi, :ta].contiguous().clone()
+            total_frames += ta
+            cached.append(
+                {
+                    "audio_fp16": ah,
+                    "draft_ids": draft_ids,
+                    "tgt_ids": tgt_ids,
+                    "hw_cands": extract_candidate_hotwords(tgt_str),
+                }
+            )
+        if step % 150 == 0 or step == len(loader):
+            mb = (total_frames * 512 * 2) / (1024 * 1024)
+            el = time.perf_counter() - t0
+            print(
+                f"  [stage2-cache] batch {step}/{len(loader)} | cached={len(cached)} clips | RAM={mb:.0f} MB ({el:.0f}s)",
+                flush=True,
+            )
+    return cached
+
+
+def perturb_draft_ids(draft_ids: list[int], vocab_limit: int, rng: random.Random, prob: float = 0.22) -> list[int]:
+    """Randomly inject small CTC-like errors (token drop/sub/dup) so Refiner MUST consult `audio_hidden`!"""
+    if not draft_ids or rng.random() >= prob:
+        return draft_ids
+    out = list(draft_ids)
+    n_ops = max(1, int(len(out) * rng.uniform(0.08, 0.20)))
+    for _ in range(n_ops):
+        if not out:
+            break
+        op = rng.random()
+        pos = rng.randrange(len(out))
+        if op < 0.45 and len(out) > 1:
+            out.pop(pos)  # deletion
+        elif op < 0.80:
+            out[pos] = rng.randrange(vocab_limit)  # substitution
+        else:
+            out.insert(pos, out[pos])  # duplication
+    return out[:192]
+
+
+def augment_audio_hidden(audio: torch.Tensor, audio_lens: torch.Tensor, rng: random.Random) -> torch.Tensor:
+    """Lightweight SpecAugment time-masking + Gaussian jitter directly on `audio_hidden_2x`."""
+    out = audio.clone()
+    if rng.random() < 0.5:
+        out.add_(torch.randn_like(out) * 0.03)
+    B = out.size(0)
+    lens_list = audio_lens.tolist()
+    for bi in range(B):
+        ta = int(lens_list[bi])
+        if ta < 8 or rng.random() >= 0.5:
+            continue
+        for _ in range(rng.randint(1, 2)):
+            w = rng.randint(1, min(4, ta // 4))
+            t0 = rng.randint(0, ta - w)
+            out[bi, t0 : t0 + w, :] = 0.0
+    return out
 
 
 def load_stage1_from_checkpoint(
@@ -295,7 +512,7 @@ def load_stage1_from_checkpoint(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Fast Stage-2 Trainer for KVoice-ASR-Lite-143M Audio-Conditioned Refiner")
+    parser = argparse.ArgumentParser(description="Stage-2 v2 Trainer: ~10.9 MB RoPE + Qwen-SVD Audio-Refiner (20x Cached)")
     parser.add_argument("--stage1-ckpt", type=Path, required=True, help="Stage-1 .pt path OR 'funasr_70l_base'")
     parser.add_argument("--base-dir", type=Path, default=ASR_DIR / "runs" / "lite_funasr_fp32_src")
     parser.add_argument("--stage1-sim-int4-block", type=int, default=64, help="Simulate INT4 block_size on frozen Stage-1 (0=FP32)")
@@ -307,15 +524,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--n-heads", type=int, default=6)
     parser.add_argument("--d-ff", type=int, default=1536)
     parser.add_argument("--vocab-size", type=int, default=16384)
-    parser.add_argument("--epochs", type=int, default=4)
-    parser.add_argument("--batch-size", type=int, default=24)
-    parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=18)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--extract-batch-size", type=int, default=32)
+    parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=4e-4)
-    parser.add_argument("--hotword-prob", type=float, default=0.35)
-    parser.add_argument("--draft-drop-prob", type=float, default=0.15)
-    parser.add_argument("--qat-start-frac", type=float, default=0.65)
+    parser.add_argument("--lr", type=float, default=1.0e-3)
+    parser.add_argument("--label-smoothing", type=float, default=0.02)
+    parser.add_argument("--hotword-prob", type=float, default=0.30)
+    parser.add_argument("--draft-drop-prob", type=float, default=0.10)
+    parser.add_argument("--draft-noise-prob", type=float, default=0.22)
+    parser.add_argument("--qat-start-frac", type=float, default=0.70)
     parser.add_argument("--qat-block-size", type=int, default=32)
+    parser.add_argument("--no-svd-embed-init", action="store_true")
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--require-cuda", action="store_true", help="Fail fast if CUDA GPU is not visible")
@@ -352,18 +573,44 @@ def main(argv: list[str] | None = None) -> int:
         args.stage1_ckpt, device, base_dir=args.base_dir, sim_int4_block=args.stage1_sim_int4_block
     )
     if str(args.stage1_ckpt) == "funasr_70l_base":
-        # Save clean unpruned 70L checkpoint for export_lite_onnx.py
         set_fake_qat(stage1, bits=0)
         torch.save({"model": stage1.state_dict(), "vocab_meta": s1_meta}, str(args.out_dir / "stage1_70l_base.pt"))
         if args.stage1_sim_int4_block > 0:
             set_fake_qat(stage1, bits=4, block_size=args.stage1_sim_int4_block, symmetric=True)
     ref_tok, ref_meta = build_or_load_refiner_tokenizer(args.out_dir, target_vocab_size=args.vocab_size)
 
-    eval_base = args.eval_manifest.parent
-    eval_items = [
-        (r, extract_kaldi_lfr(read_audio_16k_mono(resolve_audio(eval_base, r["audio_path"])))[0])
-        for r in eval_rows
-    ]
+    # Pass 0: One-pass pre-extraction of 400 eval clips + 50k train clips into RAM (~2.1 GB)!
+    print("[stage2-pass0] Pre-extracting 400 blind eval features & Stage-1 baseline...", flush=True)
+    eval_cached, s1_metrics = pre_extract_eval_400(
+        stage1, eval_rows, args.eval_manifest.parent, ctc_toks, ctc_blank, ref_tok, device
+    )
+    print(
+        f"[stage2-pass0] Stage-1 Baseline (400-clip): ALL={s1_metrics['overall_mer']*100:.2f}% | "
+        f"ASCEND={s1_metrics['ascend_mer']*100:.2f}% | ZH={s1_metrics['fleurs_zh_mer']*100:.2f}% | "
+        f"EN={s1_metrics['fleurs_en_mer']*100:.2f}% | LIB={s1_metrics['libri_other_mer']*100:.2f}%",
+        flush=True,
+    )
+
+    print(f"[stage2-pass0] Pre-extracting {len(train_rows)} train clips (FP16 audio_hidden_2x + CTC drafts) into RAM...", flush=True)
+    train_cached = pre_extract_train_cache(
+        stage1,
+        train_rows,
+        args.train_manifest.parent,
+        ctc_toks,
+        ctc_blank,
+        ref_tok,
+        device,
+        amp_dtype=amp_dtype,
+        use_amp=use_amp,
+        batch_size=args.extract_batch_size,
+        num_workers=args.num_workers,
+        seed=args.seed,
+    )
+    # Free Stage-1 from GPU VRAM!
+    del stage1
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    print(f"[stage2-pass0] Freed Stage-1 from VRAM! Cached {len(train_cached)} clips -> starting 20x-fast Stage-2 training!", flush=True)
 
     cfg = AudioRefinerConfig(
         vocab_size=int(ref_meta["vocab_size"]),
@@ -377,35 +624,47 @@ def main(argv: list[str] | None = None) -> int:
         bos_id=int(ref_meta["bos_id"]),
         eos_id=int(ref_meta["eos_id"]),
         sep_id=int(ref_meta["sep_id"]),
+        use_rope=True,
     )
     refiner = KVoiceAudioRefiner(cfg).to(device)
+    if not args.no_svd_embed_init:
+        init_embed_from_qwen_svd(
+            refiner,
+            kept_old_ids=ref_meta.get("kept_old_ids", []),
+            source_model_id=str(ref_meta.get("source_model_id", "Qwen/Qwen3-ASR-0.6B-hf")),
+            target_std=0.02,
+        )
     n_params = sum(p.numel() for p in refiner.parameters())
-    print(f"[stage2-fast] KVoiceAudioRefiner ({cfg.n_layers}L d={cfg.d_model} h={cfg.n_heads} V={cfg.vocab_size}) params={n_params/1e6:.2f}M", flush=True)
+    print(
+        f"[stage2-v2] KVoiceAudioRefiner (RoPE, {cfg.n_layers}L d={cfg.d_model} h={cfg.n_heads} V={cfg.vocab_size}) "
+        f"params={n_params/1e6:.2f}M | embed_std={float(refiner.embed_tokens.weight.std().item()):.4f}",
+        flush=True,
+    )
 
-    train_base = args.train_manifest.parent
-    durations = [float(r.get("duration_sec", 4.0)) for r in train_rows]
-    ds = Stage2LfrDataset(train_rows, train_base)
-    sampler = LengthBucketBatchSampler(durations, args.batch_size, seed=args.seed)
+    distractor_pool: list[str] = []
+    for item in train_cached[:5000]:
+        distractor_pool.extend(item["hw_cands"])
+    distractor_pool = list(dict.fromkeys(distractor_pool))[:5000]
+    vocab_real = int(ref_meta["pad_id"])
 
-    optimizer = torch.optim.AdamW(refiner.parameters(), lr=args.lr, weight_decay=0.02, betas=(0.9, 0.98))
+    cached_lengths = [float(it["audio_fp16"].size(0)) for it in train_cached]
+    sampler = LengthBucketBatchSampler(cached_lengths, args.batch_size, seed=args.seed)
     steps_per_ep = max(1, math.ceil(len(sampler) / args.grad_accum))
     total_steps = args.max_steps if args.max_steps > 0 else steps_per_ep * args.epochs
-    warmup_steps = min(300, max(20, total_steps // 15))
+    warmup_steps = min(400, max(30, total_steps // 15))
     qat_step = int(total_steps * args.qat_start_frac)
+
+    optimizer = torch.optim.AdamW(refiner.parameters(), lr=args.lr, weight_decay=0.02, betas=(0.9, 0.98))
 
     def _lr_lambda(step: int) -> float:
         if step < warmup_steps:
             return float(step + 1) / float(warmup_steps)
         prog = (step - warmup_steps) / float(max(1, total_steps - warmup_steps))
-        return 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
 
-    distractor_pool: list[str] = []
-    for r in train_rows[:4000]:
-        distractor_pool.extend(extract_candidate_hotwords(clean_target_text(r)))
-    distractor_pool = list(dict.fromkeys(distractor_pool))[:5000]
-
+    ckpt_version = "v2_rope_svd"
     best_mer = 999.0
     history: list[dict[str, Any]] = []
     global_step = 0
@@ -414,24 +673,20 @@ def main(argv: list[str] | None = None) -> int:
     start_ep = 0
     if resume_ckpt.is_file():
         ck = torch.load(str(resume_ckpt), map_location="cpu", weights_only=False)
-        refiner.load_state_dict(ck["model"])
-        best_mer = float(ck.get("best_mer", 999.0))
-        global_step = int(ck.get("global_step", 0))
-        start_ep = int(ck.get("next_epoch", 0))
-        history = list(ck.get("history", []))
-        print(f"[stage2-resume] Loaded {resume_ckpt} (step={global_step}, best_mer={best_mer*100:.2f}%, ep={start_ep})", flush=True)
+        if ck.get("ckpt_version") != ckpt_version:
+            print(f"[stage2-resume] Ignoring legacy checkpoint (version={ck.get('ckpt_version')!r} != {ckpt_version!r}); starting fresh!", flush=True)
+        else:
+            refiner.load_state_dict(ck["model"])
+            best_mer = float(ck.get("best_mer", 999.0))
+            global_step = int(ck.get("global_step", 0))
+            start_ep = int(ck.get("next_epoch", 0))
+            history = list(ck.get("history", []))
+            for _ in range(global_step):
+                scheduler.step()
+            print(f"[stage2-resume] Loaded {resume_ckpt} (step={global_step}, best_mer={best_mer*100:.2f}%, ep={start_ep})", flush=True)
 
     for ep in range(start_ep, args.epochs):
         sampler.set_epoch(ep)
-        loader = DataLoader(
-            ds,
-            batch_sampler=sampler,
-            num_workers=args.num_workers,
-            collate_fn=stage2_collate_fn,
-            worker_init_fn=_worker_init_fn,
-            pin_memory=(device.type == "cuda"),
-            prefetch_factor=4 if args.num_workers > 0 else None,
-        )
         refiner.train()
         optimizer.zero_grad(set_to_none=True)
         micro = 0
@@ -439,47 +694,33 @@ def main(argv: list[str] | None = None) -> int:
         t_ep = time.perf_counter()
         ep_step = 0
 
-        for packed in loader:
-            if packed is None:
-                continue
+        for batch_idxs in sampler:
             if not qat_enabled and global_step >= qat_step and qat_step > 0:
                 n_q = set_fake_qat(refiner, bits=4, block_size=args.qat_block_size, symmetric=True)
                 qat_enabled = True
-                print(f"[stage2] Enabled symmetric 4-bit b{args.qat_block_size} Fake-QAT on {n_q} Refiner layers at step {global_step}!", flush=True)
-
-            x, x_lens, targets_txt = packed
-            B = x.size(0)
-            x = x.to(device, non_blocking=True)
-            x_lens = x_lens.to(device, non_blocking=True)
-
-            with torch.no_grad():
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    s1_logits, s1_h = stage1(x, x_lens, return_hidden=True)
-                audio_2x, audio_lens = pool_audio_hidden_2x(s1_h.float(), x_lens)
-                top1 = s1_logits.argmax(dim=-1).cpu().tolist()
-                lens_cpu = x_lens.cpu().tolist()
+                print(f"[stage2-v2] Enabled symmetric 4-bit b{args.qat_block_size} Fake-QAT on {n_q} Refiner layers at step {global_step}!", flush=True)
 
             seqs: list[list[int]] = []
             labels: list[list[int]] = []
-            keep_b: list[int] = []
-            for bi in range(B):
-                draft_str = decode_ctc_ids(top1[bi][: lens_cpu[bi]], ctc_toks, ctc_blank)
-                tgt_str = targets_txt[bi]
+            audios: list[torch.Tensor] = []
+            for idx in batch_idxs:
+                it = train_cached[idx]
                 hw_ids: list[int] = []
                 if distractor_pool and rng.random() < args.hotword_prob:
-                    cands = extract_candidate_hotwords(tgt_str)
+                    cands = it["hw_cands"]
                     pos_hw = rng.sample(cands, min(len(cands), rng.randint(1, 3))) if cands else []
                     neg_hw = rng.sample(distractor_pool, min(len(distractor_pool), rng.randint(2, 5)))
                     all_hw = pos_hw + neg_hw
                     rng.shuffle(all_hw)
                     hw_ids = ref_tok.encode(", ".join(all_hw)).ids[:48]
 
-                draft_ids = [] if rng.random() < args.draft_drop_prob else ref_tok.encode(draft_str).ids[:192]
-                tgt_ids = ref_tok.encode(tgt_str).ids[:192]
-                if not tgt_ids:
-                    continue
+                if rng.random() < args.draft_drop_prob:
+                    d_ids: list[int] = []
+                else:
+                    d_ids = perturb_draft_ids(it["draft_ids"], vocab_real, rng, prob=args.draft_noise_prob)
 
-                prompt = [cfg.bos_id] + hw_ids + [cfg.sep_id] + draft_ids + [cfg.sep_id]
+                tgt_ids = it["tgt_ids"]
+                prompt = [cfg.bos_id] + hw_ids + [cfg.sep_id] + d_ids + [cfg.sep_id]
                 full = (prompt + tgt_ids + [cfg.eos_id])[: cfg.max_seq_len]
                 inp_seq = full[:-1]
                 lbl_seq = full[1:]
@@ -487,30 +728,37 @@ def main(argv: list[str] | None = None) -> int:
                 lbl_seq = [-100] * min(mask_upto, len(lbl_seq)) + lbl_seq[min(mask_upto, len(lbl_seq)) :]
                 seqs.append(inp_seq)
                 labels.append(lbl_seq)
-                keep_b.append(bi)
+                audios.append(it["audio_fp16"])
 
-            if not keep_b:
+            if not seqs:
                 continue
-            if len(keep_b) != B:
-                idx_t = torch.tensor(keep_b, dtype=torch.long, device=device)
-                audio_2x = audio_2x.index_select(0, idx_t)
-                audio_lens = audio_lens.index_select(0, idx_t)
 
-            BK = len(keep_b)
+            B = len(seqs)
             max_s = max(len(s) for s in seqs)
-            inp_t = torch.full((BK, max_s), cfg.pad_id, dtype=torch.long, device=device)
-            lbl_t = torch.full((BK, max_s), -100, dtype=torch.long, device=device)
-            for bi, (s, lb) in enumerate(zip(seqs, labels)):
-                inp_t[bi, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
-                lbl_t[bi, : len(lb)] = torch.tensor(lb, dtype=torch.long, device=device)
+            max_a = max(a.size(0) for a in audios)
+            inp_t = torch.full((B, max_s), cfg.pad_id, dtype=torch.long)
+            lbl_t = torch.full((B, max_s), -100, dtype=torch.long)
+            aud_t = torch.zeros((B, max_a, 512), dtype=torch.float32)
+            aud_lens = torch.zeros((B,), dtype=torch.long)
+            for bi, (s, lb, a) in enumerate(zip(seqs, labels, audios)):
+                inp_t[bi, : len(s)] = torch.tensor(s, dtype=torch.long)
+                lbl_t[bi, : len(lb)] = torch.tensor(lb, dtype=torch.long)
+                aud_t[bi, : a.size(0)] = a.float()
+                aud_lens[bi] = a.size(0)
+
+            aud_t = augment_audio_hidden(aud_t, aud_lens, rng)
+            inp_t = inp_t.to(device, non_blocking=True)
+            lbl_t = lbl_t.to(device, non_blocking=True)
+            aud_t = aud_t.to(device, non_blocking=True)
+            aud_lens = aud_lens.to(device, non_blocking=True)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                logits = refiner(inp_t, audio_2x, audio_lens)
+                logits = refiner(inp_t, aud_t, aud_lens)
                 loss = F.cross_entropy(
                     logits.float().reshape(-1, cfg.vocab_size),
                     lbl_t.reshape(-1),
                     ignore_index=-100,
-                    label_smoothing=0.05,
+                    label_smoothing=args.label_smoothing,
                 )
 
             if not torch.isfinite(loss):
@@ -523,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
             run_n += 1
 
             if micro >= args.grad_accum:
-                torch.nn.utils.clip_grad_norm_(refiner.parameters(), 2.0)
+                torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.5)
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
@@ -531,12 +779,12 @@ def main(argv: list[str] | None = None) -> int:
                 global_step += 1
                 ep_step += 1
 
-                if global_step % 50 == 0 or global_step == 1:
+                if global_step % 200 == 0 or global_step in (1, 20, 50, 100):
                     el = time.perf_counter() - t_ep
                     sps = el / max(1, ep_step)
                     print(
                         f"  [stage2 ep={ep+1}/{args.epochs} step={global_step} ({ep_step}/{steps_per_ep})] "
-                        f"loss={run_loss/max(1,run_n):.3f} qat={qat_enabled} lr={scheduler.get_last_lr()[0]:.2e} ({el:.0f}s, {sps:.2f}s/step)",
+                        f"loss={run_loss/max(1,run_n):.3f} qat={qat_enabled} lr={scheduler.get_last_lr()[0]:.2e} ({el:.0f}s, {sps:.3f}s/step)",
                         flush=True,
                     )
                     run_loss = 0.0
@@ -545,21 +793,31 @@ def main(argv: list[str] | None = None) -> int:
                 if args.max_steps > 0 and global_step >= args.max_steps:
                     break
 
-        ev = evaluate_end_to_end_400(stage1, refiner, eval_items, eval_rows, ctc_toks, ctc_blank, ref_tok, ref_meta, device)
-        s1_m, s2_m = ev["stage1_itn"], ev["stage2_refiner"]
-        rec = {"epoch": ep + 1, "global_step": global_step, "qat": qat_enabled, **ev}
+        t_ev = time.perf_counter()
+        s2_m, samples = evaluate_cached_refiner_400(refiner, eval_cached, eval_rows, ref_tok, ref_meta, device)
+        ev_sec = time.perf_counter() - t_ev
+        rec = {
+            "epoch": ep + 1,
+            "global_step": global_step,
+            "qat": qat_enabled,
+            "stage1_itn": s1_metrics,
+            "stage2_refiner": s2_m,
+        }
         history.append(rec)
         print(
-            f"  >>> [E2E EVAL 400 ep={ep+1} qat={qat_enabled}]\n"
-            f"      Stage-1 (58L CTC+ITN): ALL={s1_m['overall_mer']*100:.2f}% | ASCEND={s1_m['ascend_mer']*100:.2f}% | ZH={s1_m['fleurs_zh_mer']*100:.2f}% | EN={s1_m['fleurs_en_mer']*100:.2f}% | LIB={s1_m['libri_other_mer']*100:.2f}%\n"
+            f"  >>> [E2E EVAL 400 ep={ep+1}/{args.epochs} qat={qat_enabled} ({ev_sec:.1f}s)]\n"
+            f"      Stage-1 (70L CTC+ITN): ALL={s1_metrics['overall_mer']*100:.2f}% | ASCEND={s1_metrics['ascend_mer']*100:.2f}% | ZH={s1_metrics['fleurs_zh_mer']*100:.2f}% | EN={s1_metrics['fleurs_en_mer']*100:.2f}% | LIB={s1_metrics['libri_other_mer']*100:.2f}%\n"
             f"      Stage-2 (+Refiner)   : ALL={s2_m['overall_mer']*100:.2f}% | ASCEND={s2_m['ascend_mer']*100:.2f}% | ZH={s2_m['fleurs_zh_mer']*100:.2f}% | EN={s2_m['fleurs_en_mer']*100:.2f}% | LIB={s2_m['libri_other_mer']*100:.2f}%",
             flush=True,
         )
+        for si, (dr, hy, rf) in enumerate(samples[:3]):
+            print(f"      [sample {si}] draft={dr!r} -> refiner={hy!r} | ref={rf!r}", flush=True)
 
         ck_payload = {
+            "ckpt_version": ckpt_version,
             "model": refiner.state_dict(),
             "config": cfg.__dict__,
-            "ref_meta": ref_meta,
+            "ref_meta": {k: v for k, v in ref_meta.items() if k != "kept_old_ids"},
             "s1_meta": s1_meta,
             "global_step": global_step,
             "best_mer": min(best_mer, s2_m["overall_mer"]),
@@ -576,7 +834,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.max_steps > 0 and global_step >= args.max_steps:
             break
 
-    print(f"\n[stage2] COMPLETE! Best End-to-End 400-Clip MER = {best_mer*100:.2f}%", flush=True)
+    print(f"\n[stage2-v2] COMPLETE! Best End-to-End 400-Clip MER = {best_mer*100:.2f}%", flush=True)
     return 0
 
 
