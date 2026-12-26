@@ -126,7 +126,12 @@ def init_embed_from_qwen_svd(
             idx_path = Path(hf_hub_download(source_model_id, "model.safetensors.index.json"))
             idx_data = json.loads(idx_path.read_text(encoding="utf-8"))
             wmap = idx_data.get("weight_map", {})
-            for k in ("thinker.model.embed_tokens.weight", "model.embed_tokens.weight", "embed_tokens.weight"):
+            for k in (
+                "model.language_model.embed_tokens.weight",
+                "thinker.model.embed_tokens.weight",
+                "model.embed_tokens.weight",
+                "embed_tokens.weight",
+            ):
                 if k in wmap:
                     st_path = Path(hf_hub_download(source_model_id, wmap[k]))
                     break
@@ -136,7 +141,12 @@ def init_embed_from_qwen_svd(
 
         emb_w: torch.Tensor | None = None
         with safe_open(str(st_path), framework="pt", device="cpu") as f:
-            for k in ("thinker.model.embed_tokens.weight", "model.embed_tokens.weight", "embed_tokens.weight"):
+            for k in (
+                "model.language_model.embed_tokens.weight",
+                "thinker.model.embed_tokens.weight",
+                "model.embed_tokens.weight",
+                "embed_tokens.weight",
+            ):
                 if k in f.keys():
                     emb_w = f.get_tensor(k).float()
                     break
@@ -413,6 +423,7 @@ def pre_extract_train_cache(
                     "draft_ids": draft_ids,
                     "tgt_ids": tgt_ids,
                     "hw_cands": extract_candidate_hotwords(tgt_str),
+                    "is_zh": bool(re.search(r"[\u4e00-\u9fff]", tgt_str)),
                 }
             )
         if step % 150 == 0 or step == len(loader):
@@ -534,6 +545,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--hotword-prob", type=float, default=0.30)
     parser.add_argument("--draft-drop-prob", type=float, default=0.10)
     parser.add_argument("--draft-noise-prob", type=float, default=0.22)
+    parser.add_argument("--concat-cs-prob", type=float, default=0.15, help="On-the-fly ZH<->EN RAM concat code-switching probability")
     parser.add_argument("--qat-start-frac", type=float, default=0.70)
     parser.add_argument("--qat-block-size", type=int, default=32)
     parser.add_argument("--no-svd-embed-init", action="store_true")
@@ -646,6 +658,10 @@ def main(argv: list[str] | None = None) -> int:
         distractor_pool.extend(item["hw_cands"])
     distractor_pool = list(dict.fromkeys(distractor_pool))[:5000]
     vocab_real = int(ref_meta["pad_id"])
+    zh_pool = [i for i, it in enumerate(train_cached) if it.get("is_zh")]
+    en_pool = [i for i, it in enumerate(train_cached) if not it.get("is_zh")]
+    space_ids = ref_tok.encode(" ").ids
+    print(f"[stage2-cs] On-the-fly RAM Concat-CS ready: prob={args.concat_cs_prob} | zh={len(zh_pool)} en={len(en_pool)}", flush=True)
 
     cached_lengths = [float(it["audio_fp16"].size(0)) for it in train_cached]
     sampler = LengthBucketBatchSampler(cached_lengths, args.batch_size, seed=args.seed)
@@ -705,10 +721,31 @@ def main(argv: list[str] | None = None) -> int:
             audios: list[torch.Tensor] = []
             for idx in batch_idxs:
                 it = train_cached[idx]
+                ah_item = it["audio_fp16"]
+                d_raw_ids = it["draft_ids"]
+                tgt_ids = it["tgt_ids"]
+                hw_cands = it["hw_cands"]
+
+                # On-the-fly zero-cost ZH<->EN Concat Code-Switching right in RAM!
+                if (
+                    args.concat_cs_prob > 0.0
+                    and zh_pool
+                    and en_pool
+                    and ah_item.size(0) <= 68
+                    and rng.random() < args.concat_cs_prob
+                ):
+                    p_idx = rng.choice(en_pool if it.get("is_zh") else zh_pool)
+                    pit = train_cached[p_idx]
+                    if ah_item.size(0) + pit["audio_fp16"].size(0) <= 130:
+                        gap = torch.zeros((rng.randint(1, 2), ah_item.size(1)), dtype=ah_item.dtype)
+                        ah_item = torch.cat([ah_item, gap, pit["audio_fp16"]], dim=0)
+                        d_raw_ids = (d_raw_ids + space_ids + pit["draft_ids"])[:192]
+                        tgt_ids = (tgt_ids + space_ids + pit["tgt_ids"])[:192]
+                        hw_cands = list(dict.fromkeys(hw_cands + pit["hw_cands"]))
+
                 hw_ids: list[int] = []
                 if distractor_pool and rng.random() < args.hotword_prob:
-                    cands = it["hw_cands"]
-                    pos_hw = rng.sample(cands, min(len(cands), rng.randint(1, 3))) if cands else []
+                    pos_hw = rng.sample(hw_cands, min(len(hw_cands), rng.randint(1, 3))) if hw_cands else []
                     neg_hw = rng.sample(distractor_pool, min(len(distractor_pool), rng.randint(2, 5)))
                     all_hw = pos_hw + neg_hw
                     rng.shuffle(all_hw)
@@ -717,9 +754,8 @@ def main(argv: list[str] | None = None) -> int:
                 if rng.random() < args.draft_drop_prob:
                     d_ids: list[int] = []
                 else:
-                    d_ids = perturb_draft_ids(it["draft_ids"], vocab_real, rng, prob=args.draft_noise_prob)
+                    d_ids = perturb_draft_ids(d_raw_ids, vocab_real, rng, prob=args.draft_noise_prob)
 
-                tgt_ids = it["tgt_ids"]
                 prompt = [cfg.bos_id] + hw_ids + [cfg.sep_id] + d_ids + [cfg.sep_id]
                 full = (prompt + tgt_ids + [cfg.eos_id])[: cfg.max_seq_len]
                 inp_seq = full[:-1]
@@ -728,7 +764,7 @@ def main(argv: list[str] | None = None) -> int:
                 lbl_seq = [-100] * min(mask_upto, len(lbl_seq)) + lbl_seq[min(mask_upto, len(lbl_seq)) :]
                 seqs.append(inp_seq)
                 labels.append(lbl_seq)
-                audios.append(it["audio_fp16"])
+                audios.append(ah_item)
 
             if not seqs:
                 continue
