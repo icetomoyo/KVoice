@@ -266,13 +266,94 @@ def _remap_id_field(val: Any, old_to_new: dict[int, int], fallback_id: int) -> A
     return old_to_new.get(int(val), fallback_id)
 
 
+def select_boundary_anchored_indices(total: int, keep: int) -> list[int]:
+    """Repair-aware layer selection (arXiv:2610.30552): lock boundary layers (0, 1, ..., N-2, N-1) + spaced middle."""
+    if keep >= total:
+        return list(range(total))
+    if keep <= 4:
+        return select_uniform_indices(total, keep)
+    anchors = {0, 1, total - 2, total - 1}
+    need_mid = keep - len(anchors)
+    mid_lo, mid_hi = 2, total - 3
+    if need_mid == 1:
+        mids = [(mid_lo + mid_hi) // 2]
+    else:
+        mids = [round(mid_lo + i * (mid_hi - mid_lo) / (need_mid - 1)) for i in range(need_mid)]
+    out = sorted(anchors | set(mids))
+    # Fill any rounding collision deterministically
+    cur = mid_lo
+    while len(out) < keep and cur <= mid_hi:
+        if cur not in out:
+            out.append(cur)
+        cur += 1
+    return sorted(out[:keep])
+
+
+def prune_encoder_ffn_width(audio_tower: torch.nn.Module, target_ffn: int) -> None:
+    """Minitron-style L2 neuron importance pruning for AuT encoder `fc1/fc2`."""
+    for layer in audio_tower.layers:
+        cur_ffn = int(layer.fc1.out_features)
+        if target_ffn <= 0 or target_ffn >= cur_ffn:
+            continue
+        w1 = layer.fc1.weight.detach().float()  # (F, D)
+        w2 = layer.fc2.weight.detach().float()  # (D, F)
+        score = w1.norm(dim=1) * w2.norm(dim=0)
+        keep_idx = torch.topk(score, k=target_ffn, largest=True).indices.sort().values
+
+        dt = layer.fc1.weight.dtype
+        new_fc1 = torch.nn.Linear(layer.fc1.in_features, target_ffn, bias=layer.fc1.bias is not None, dtype=dt)
+        new_fc1.weight = torch.nn.Parameter(layer.fc1.weight.detach()[keep_idx].clone())
+        if layer.fc1.bias is not None:
+            new_fc1.bias = torch.nn.Parameter(layer.fc1.bias.detach()[keep_idx].clone())
+
+        new_fc2 = torch.nn.Linear(target_ffn, layer.fc2.out_features, bias=layer.fc2.bias is not None, dtype=dt)
+        new_fc2.weight = torch.nn.Parameter(layer.fc2.weight.detach()[:, keep_idx].clone())
+        if layer.fc2.bias is not None:
+            new_fc2.bias = torch.nn.Parameter(layer.fc2.bias.detach().clone())
+
+        layer.fc1 = new_fc1
+        layer.fc2 = new_fc2
+
+
+def prune_decoder_mlp_width(language_model: torch.nn.Module, target_mlp: int) -> None:
+    """Minitron-style SwiGLU neuron importance pruning for Qwen3 `gate_proj/up_proj/down_proj`."""
+    for layer in language_model.layers:
+        mlp = layer.mlp
+        cur_mlp = int(mlp.gate_proj.out_features)
+        if target_mlp <= 0 or target_mlp >= cur_mlp:
+            continue
+        wg = mlp.gate_proj.weight.detach().float()  # (M, D)
+        wu = mlp.up_proj.weight.detach().float()    # (M, D)
+        wd = mlp.down_proj.weight.detach().float()  # (D, M)
+        score = wd.norm(dim=0) * torch.sqrt(wg.norm(dim=1) * wu.norm(dim=1) + 1e-12)
+        keep_idx = torch.topk(score, k=target_mlp, largest=True).indices.sort().values
+
+        dt = mlp.gate_proj.weight.dtype
+        for attr in ("gate_proj", "up_proj"):
+            old_l = getattr(mlp, attr)
+            nl = torch.nn.Linear(old_l.in_features, target_mlp, bias=old_l.bias is not None, dtype=dt)
+            nl.weight = torch.nn.Parameter(old_l.weight.detach()[keep_idx].clone())
+            if old_l.bias is not None:
+                nl.bias = torch.nn.Parameter(old_l.bias.detach()[keep_idx].clone())
+            setattr(mlp, attr, nl)
+
+        old_d = mlp.down_proj
+        nd = torch.nn.Linear(target_mlp, old_d.out_features, bias=old_d.bias is not None, dtype=dt)
+        nd.weight = torch.nn.Parameter(old_d.weight.detach()[:, keep_idx].clone())
+        if old_d.bias is not None:
+            nd.bias = torch.nn.Parameter(old_d.bias.detach().clone())
+        mlp.down_proj = nd
+
+
 def prune_qwen3_asr_to_nano(
     source_model_id: str,
     out_dir: Path,
     *,
-    keep_decoder_layers: int = 6,
-    keep_encoder_layers: int | None = None,
-    target_vocab_size: int = 16384,
+    keep_decoder_layers: int = 10,
+    keep_encoder_layers: int | None = 14,
+    encoder_ffn_dim: int = 0,
+    decoder_mlp_dim: int = 0,
+    target_vocab_size: int = 20480,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"[prune] Loading {source_model_id}...", flush=True)
@@ -322,27 +403,41 @@ def prune_qwen3_asr_to_nano(
     model.lm_head = torch.nn.Linear(hidden_size, padded_vocab_size, bias=False, dtype=old_embed.dtype)
     model.lm_head.weight = model.model.language_model.embed_tokens.weight  # preserve weight tying!
 
-    # 3. Prune Decoder layers (28 -> keep_decoder_layers) and re-index self_attn.layer_idx
+    # 3. Prune Decoder layers (28 -> keep_decoder_layers, repair-aware boundary-anchored!) and optional MLP width
     orig_dec_layers = len(model.model.language_model.layers)
-    dec_indices = select_uniform_indices(orig_dec_layers, keep_decoder_layers)
+    dec_indices = select_boundary_anchored_indices(orig_dec_layers, keep_decoder_layers)
     kept_dec = torch.nn.ModuleList([model.model.language_model.layers[i] for i in dec_indices])
     for new_i, layer in enumerate(kept_dec):
         if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "layer_idx"):
             layer.self_attn.layer_idx = new_i
     model.model.language_model.layers = kept_dec
-    print(f"[prune] Decoder layers: {orig_dec_layers} -> {len(kept_dec)} (indices={dec_indices})", flush=True)
+    if decoder_mlp_dim and decoder_mlp_dim > 0:
+        prune_decoder_mlp_width(model.model.language_model, decoder_mlp_dim)
+        cfg.text_config.intermediate_size = decoder_mlp_dim
+    print(
+        f"[prune] Decoder layers: {orig_dec_layers} -> {len(kept_dec)} (indices={dec_indices}) | "
+        f"MLP={cfg.text_config.intermediate_size}",
+        flush=True,
+    )
 
-    # 4. Optional Encoder layer pruning
+    # 4. Optional Encoder layer pruning (X-AuT) + optional FFN width pruning (Minitron)
     orig_enc_layers = len(model.model.audio_tower.layers)
     enc_indices = list(range(orig_enc_layers))
     if keep_encoder_layers is not None and keep_encoder_layers < orig_enc_layers:
-        enc_indices = select_uniform_indices(orig_enc_layers, keep_encoder_layers)
+        enc_indices = select_boundary_anchored_indices(orig_enc_layers, keep_encoder_layers)
         model.model.audio_tower.layers = torch.nn.ModuleList(
             [model.model.audio_tower.layers[i] for i in enc_indices]
         )
         cfg.audio_config.encoder_layers = len(enc_indices)
         cfg.audio_config.num_hidden_layers = len(enc_indices)
-        print(f"[prune] Encoder layers: {orig_enc_layers} -> {len(enc_indices)} (indices={enc_indices})", flush=True)
+    if encoder_ffn_dim and encoder_ffn_dim > 0:
+        prune_encoder_ffn_width(model.model.audio_tower, encoder_ffn_dim)
+        cfg.audio_config.encoder_ffn_dim = encoder_ffn_dim
+    print(
+        f"[prune] Encoder layers: {orig_enc_layers} -> {len(enc_indices)} (indices={enc_indices}) | "
+        f"FFN={cfg.audio_config.encoder_ffn_dim}",
+        flush=True,
+    )
 
     # 5. Update config & generation_config special token IDs and layer counts
     cfg.text_config.vocab_size = padded_vocab_size
@@ -393,8 +488,10 @@ def prune_qwen3_asr_to_nano(
         "total_params_m": round(total_params / 1e6, 2),
         "encoder_layers": len(enc_indices),
         "encoder_layer_indices": enc_indices,
+        "encoder_ffn_dim": int(cfg.audio_config.encoder_ffn_dim),
         "decoder_layers": len(dec_indices),
         "decoder_layer_indices": dec_indices,
+        "decoder_mlp_dim": int(cfg.text_config.intermediate_size),
         "active_vocab_size": actual_token_count,
         "padded_vocab_size": padded_vocab_size,
         "kept_old_ids": kept_old_ids,
@@ -426,15 +523,19 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=ASR_DIR / "runs" / "kvoice_asr_nano_init",
     )
-    parser.add_argument("--keep-decoder-layers", type=int, default=6)
-    parser.add_argument("--keep-encoder-layers", type=int, default=None)
-    parser.add_argument("--target-vocab-size", type=int, default=16384)
+    parser.add_argument("--keep-decoder-layers", type=int, default=10)
+    parser.add_argument("--keep-encoder-layers", type=int, default=14)
+    parser.add_argument("--encoder-ffn-dim", type=int, default=2304, help="0 = keep original 3584")
+    parser.add_argument("--decoder-mlp-dim", type=int, default=2048, help="0 = keep original 3072")
+    parser.add_argument("--target-vocab-size", type=int, default=20480)
     args = parser.parse_args(argv)
     prune_qwen3_asr_to_nano(
         args.source,
         args.out_dir,
         keep_decoder_layers=args.keep_decoder_layers,
         keep_encoder_layers=args.keep_encoder_layers,
+        encoder_ffn_dim=args.encoder_ffn_dim,
+        decoder_mlp_dim=args.decoder_mlp_dim,
         target_vocab_size=args.target_vocab_size,
     )
     return 0
