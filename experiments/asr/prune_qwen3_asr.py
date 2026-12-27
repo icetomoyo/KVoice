@@ -158,7 +158,8 @@ def build_pruned_bpe_vocab(
     # Tier 2: Common English/ASCII words & subwords (lower BPE IDs = highest frequency)
     # Tier 3: Common 2-char Chinese words & remaining mixed ZH/EN tokens
     tier1_zh_single: list[str] = []
-    tier2_en_and_zh2: list[str] = []
+    tier2_zh2: list[str] = []
+    tier2_en: list[str] = []
     tier3_extra_zhen: list[str] = []
 
     for tid in range(256, len(vocab)):
@@ -171,13 +172,13 @@ def build_pruned_bpe_vocab(
             continue
         if _CJK_ONLY_RE.match(decoded) and len(decoded) == 1:
             tier1_zh_single.append(tok)
-        elif _PURE_ZH_RE.match(decoded) and len(decoded) <= 2:
-            tier2_en_and_zh2.append(tok)
+        elif _PURE_ZH_RE.match(decoded) and len(decoded) <= 3:
+            tier2_zh2.append(tok)
         elif _PURE_ASCII_EN_RE.match(decoded) and len(decoded.strip()) <= 16:
             # Filter out long code/whitespace junk; keep clean English words, subwords, digits, punct
             stripped = decoded.strip()
             if stripped and (stripped.isalnum() or len(stripped) <= 3):
-                tier2_en_and_zh2.append(tok)
+                tier2_en.append(tok)
         elif _MIXED_ZH_EN_RE.match(decoded) and len(decoded) <= 4:
             tier3_extra_zhen.append(tok)
 
@@ -201,17 +202,35 @@ def build_pruned_bpe_vocab(
         kept_base.update(needed)
         return True
 
-    # First ensure all single-char CJK ideographs are kept (typically ~4,000-5,500 chars)
-    for tok in tier1_zh_single:
+    # 1) Keep top single-char CJK ideographs (cap at 5,000 most frequent by BPE ID so rare archaic CJK don't starve words)
+    tier1_sorted = sorted(tier1_zh_single, key=lambda t: vocab[t])
+    for tok in tier1_sorted[:5000]:
         try_add_with_closure(tok)
 
-    # Next fill remaining budget in original BPE frequency order (interleaving EN words & 2-char ZH!)
-    tier2_sorted = sorted(tier2_en_and_zh2, key=lambda t: vocab[t])
-    for tok in tier2_sorted:
+    # 2) Balanced ZH multi-char words (99k..145k) & EN words (256..60k) — interleave by rank so EN low IDs NEVER starve ZH!
+    zh2_sorted = sorted(tier2_zh2, key=lambda t: vocab[t])
+    en_sorted = sorted(tier2_en, key=lambda t: vocab[t])
+    zi, ei = 0, 0
+    # 45% ZH multi-char words + 55% EN words (interleaved 9 ZH : 11 EN in rank order!)
+    step_k = 0
+    while len(kept_base) < max_regular_tokens and (zi < len(zh2_sorted) or ei < len(en_sorted)):
+        want_zh = (step_k % 20) < 9
+        step_k += 1
+        if want_zh and zi < len(zh2_sorted):
+            try_add_with_closure(zh2_sorted[zi])
+            zi += 1
+        elif ei < len(en_sorted):
+            try_add_with_closure(en_sorted[ei])
+            ei += 1
+        elif zi < len(zh2_sorted):
+            try_add_with_closure(zh2_sorted[zi])
+            zi += 1
+
+    # 3) Any leftover slots -> remaining single CJK chars + mixed ZH/EN
+    for tok in tier1_sorted[5000:]:
         if len(kept_base) >= max_regular_tokens:
             break
         try_add_with_closure(tok)
-
     if len(kept_base) < max_regular_tokens:
         tier3_sorted = sorted(tier3_extra_zhen, key=lambda t: vocab[t])
         for tok in tier3_sorted:

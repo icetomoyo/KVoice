@@ -56,6 +56,8 @@ def export_compact_bundle(
     out_dir: Path,
     *,
     block_size: int = 32,
+    mlp_bits: int = 4,
+    mlp_block_size: int = 64,
     enc_acc_level: int = 0,
     dec_acc_level: int = 4,
 ) -> dict[str, Any]:
@@ -134,13 +136,41 @@ def export_compact_bundle(
         dynamo=False,
     )
     m_dec = onnx.load(str(dec_fp32), load_external_data=True)
-    q_dec = MatMulNBitsQuantizer(m_dec, bits=4, block_size=block_size, is_symmetric=True, accuracy_level=dec_acc_level)
-    q_dec.process()
+    if mlp_bits == 2:
+        # Mixed precision: 2-bit b64/b128 on Decoder MLP (gate/up/down_proj) + 4-bit b32 on Attn & lm_head!
+        # Note: ORT MatMulNBitsQuantizer reliably honors `nodes_to_exclude` (not `nodes_to_include`)!
+        all_mm = [n.name for n in m_dec.graph.node if n.op_type == "MatMul"]
+        mlp_nodes = [n for n in all_mm if any(k in n for k in ("gate_proj", "up_proj", "down_proj"))]
+        mlp_set = set(mlp_nodes)
+        non_mlp_nodes = [n for n in all_mm if n not in mlp_set]
+        q_mlp = MatMulNBitsQuantizer(
+            m_dec,
+            bits=2,
+            block_size=mlp_block_size,
+            is_symmetric=True,
+            accuracy_level=dec_acc_level,
+            nodes_to_exclude=non_mlp_nodes,
+        )
+        q_mlp.process()
+        q_dec = MatMulNBitsQuantizer(
+            q_mlp.model.model,
+            bits=4,
+            block_size=block_size,
+            is_symmetric=True,
+            accuracy_level=dec_acc_level,
+            nodes_to_exclude=mlp_nodes,
+        )
+        q_dec.process()
+        dec_tag = f"Attn4b-b{block_size} + MLP2b-b{mlp_block_size} ({len(mlp_nodes)} 2b / {len(non_mlp_nodes)} 4b) FP16s al{dec_acc_level}"
+    else:
+        q_dec = MatMulNBitsQuantizer(m_dec, bits=4, block_size=block_size, is_symmetric=True, accuracy_level=dec_acc_level)
+        q_dec.process()
+        dec_tag = f"INT4 b{block_size} FP16s al{dec_acc_level}"
     compress_fp32_initializers_to_fp16_cast(q_dec.model.model, min_elems=1024, quantize_conv_int8=False)
     q_dec.model.save_model_to_file(str(dec_path), use_external_data_format=False)
     shutil.rmtree(dec_fp32_dir, ignore_errors=True)
     dec_mb = dec_path.stat().st_size / (1024 * 1024)
-    print(f"[export] Decoder ({dec_layers}L, V={vocab_size}) -> {dec_path.name} ({dec_mb:.2f} MB, INT4 b{block_size} FP16s al{dec_acc_level}, shared embed=0.00 MB!)", flush=True)
+    print(f"[export] Decoder ({dec_layers}L, V={vocab_size}) -> {dec_path.name} ({dec_mb:.2f} MB, {dec_tag}, shared embed=0.00 MB!)", flush=True)
 
     # 3. Copy tokenizer & save runtime metadata for zero-Python `@kvoice/runtime`
     for fname in ("tokenizer.json", "tokenizer_config.json", "nano_surgery_meta.json"):
@@ -307,11 +337,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--eval-dir", type=Path, default=None)
     parser.add_argument("--block-size", type=int, default=32)
+    parser.add_argument("--mlp-bits", type=int, default=4, help="2 = mixed 2-bit Decoder MLP + 4-bit Attn/lm_head")
+    parser.add_argument("--mlp-block-size", type=int, default=64, help="Block size for 2-bit Decoder MLP (64 or 128)")
     parser.add_argument("--threads", type=int, default=4)
     parser.add_argument("--eval-limit", type=int, default=0)
     args = parser.parse_args(argv)
 
-    export_compact_bundle(args.model_dir, args.out_dir, block_size=args.block_size)
+    export_compact_bundle(
+        args.model_dir,
+        args.out_dir,
+        block_size=args.block_size,
+        mlp_bits=args.mlp_bits,
+        mlp_block_size=args.mlp_block_size,
+    )
     if args.eval_dir and (args.eval_dir / "eval.jsonl").is_file():
         bench_compact_onnx(args.model_dir, args.out_dir, args.eval_dir, threads=args.threads, limit=args.eval_limit)
     return 0

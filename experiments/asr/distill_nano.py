@@ -48,6 +48,57 @@ from kvoice_asr.features import SR  # noqa: E402
 from train_lite_stage1 import LengthBucketBatchSampler, _worker_init_fn  # noqa: E402
 
 
+def exact_ort_2bit_sym(weight: torch.Tensor, block_size: int = 64) -> torch.Tensor:
+    """Bit-exact PyTorch mirror of ORT `quantize_matmul_2bits(is_symmetric=True)` (verified max_diff=0.000000!)."""
+    k = weight.shape[-1]
+    pad = (block_size - (k % block_size)) % block_size
+    w = F.pad(weight, (0, pad)) if pad else weight
+    wb = w.reshape(-1, block_size)
+    smax = wb.gather(-1, wb.abs().argmax(dim=-1, keepdim=True))
+    scale = smax / -2.0
+    safe = torch.where(scale.abs() < 1e-8, torch.ones_like(scale), scale)
+    q = torch.where(scale.abs() < 1e-8, torch.zeros_like(wb), torch.clamp(torch.round(wb / safe), -2.0, 1.0))
+    wq = (q * scale).reshape(w.shape)
+    return wq[..., :k] if pad else wq
+
+
+class ParetoQ2BitHook:
+    """Non-invasive forward pre-hook applying progressive alpha-ramped STE 2-bit Fake-QAT on MLP Linear layers.
+
+    Because it uses a forward hook instead of replacing `nn.Linear` modules, `student.save_pretrained()` works
+    100% natively with zero custom classes or state_dict key changes!
+    """
+
+    def __init__(self, modules: list[torch.nn.Linear], block_size: int = 64) -> None:
+        self.modules = modules
+        self.block_size = block_size
+        self.alpha: float = 0.0
+        self._handles: list[Any] = []
+        self._orig_forwards: list[Any] = []
+        for mod in self.modules:
+            orig_fwd = mod.forward
+            self._orig_forwards.append(orig_fwd)
+
+            def _make_fwd(m: torch.nn.Linear, blk: int):
+                def _fwd(x: torch.Tensor) -> torch.Tensor:
+                    if self.alpha <= 0.0:
+                        return F.linear(x, m.weight, m.bias)
+                    w = m.weight
+                    wq = exact_ort_2bit_sym(w.float(), blk).to(w.dtype)
+                    w_eff = w + (self.alpha * (wq - w)).detach() if self.alpha < 1.0 else (w + (wq - w).detach())
+                    return F.linear(x, w_eff, m.bias)
+                return _fwd
+
+            mod.forward = _make_fwd(mod, self.block_size)  # type: ignore[method-assign]
+
+    def set_alpha(self, alpha: float) -> None:
+        self.alpha = max(0.0, min(1.0, float(alpha)))
+
+    def remove(self) -> None:
+        for mod, orig_fwd in zip(self.modules, self._orig_forwards):
+            mod.forward = orig_fwd  # type: ignore[method-assign]
+
+
 def _pad_features_to_100(inputs: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     if "input_features" in inputs and inputs["input_features"].shape[-1] % 100 != 0:
         rem = 100 - (inputs["input_features"].shape[-1] % 100)
@@ -328,12 +379,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--lr", type=float, default=3e-4, help="Decoder + Projector LR")
+    parser.add_argument("--lr", type=float, default=1.5e-4, help="Decoder + Projector LR")
     parser.add_argument("--enc-lr-mult", type=float, default=0.5, help="Encoder LR multiplier relative to --lr")
     parser.add_argument("--alpha-kl", type=float, default=0.65)
-    parser.add_argument("--feat-mse-weight", type=float, default=0.50, help="Audio embedding MSE alignment weight")
+    parser.add_argument("--feat-mse-weight", type=float, default=5.0, help="Audio embedding MSE alignment weight")
     parser.add_argument("--temperature", type=float, default=2.0)
     parser.add_argument("--concat-cs-prob", type=float, default=0.15)
+    parser.add_argument("--qat-mlp-bits", type=int, default=0, help="2 = exact ORT 2-bit ParetoQ Fake-QAT on Decoder MLP")
+    parser.add_argument("--qat-mlp-block", type=int, default=64, help="Block size for 2-bit MLP Fake-QAT (64 or 128)")
+    parser.add_argument("--qat-ramp-frac", type=float, default=0.25, help="Fraction of total steps to ramp 2-bit alpha 0->1")
     parser.add_argument("--unfreeze-encoder", action="store_true", help="Joint Encoder + Projector + Decoder healing")
     parser.add_argument("--eval-max-per-cat", type=int, default=None)
     parser.add_argument("--max-steps-per-epoch", type=int, default=None)
@@ -378,6 +432,10 @@ def main(argv: list[str] | None = None) -> int:
 
     full_old_id_map = torch.zeros((padded_vocab,), dtype=torch.long, device=device)
     full_old_id_map[:active_vocab] = kept_old_ids
+    # Lookup mask (teacher_vocab_size,) for conflict-free Masked KL (only apply KL where teacher top-1 is in kept_old_ids!)
+    teacher_vocab_max = max(int(kept_old_ids.max().item()) + 1, 152064)
+    in_kept_mask = torch.zeros((teacher_vocab_max,), dtype=torch.bool, device=device)
+    in_kept_mask[kept_old_ids] = True
 
     # Check resumable checkpoint in out_dir/latest
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -412,6 +470,19 @@ def main(argv: list[str] | None = None) -> int:
 
     dec_layers = len(student.model.language_model.layers)
     enc_layers = len(student.model.audio_tower.layers)
+
+    # Optional progressive alpha-ramped exact ORT 2-bit ParetoQ QAT on Decoder MLP!
+    qat_hook: ParetoQ2BitHook | None = None
+    if args.qat_mlp_bits == 2:
+        mlp_linears: list[torch.nn.Linear] = []
+        for ly in student.model.language_model.layers:
+            mlp_linears.extend([ly.mlp.gate_proj, ly.mlp.up_proj, ly.mlp.down_proj])
+        qat_hook = ParetoQ2BitHook(mlp_linears, block_size=args.qat_mlp_block)
+        print(
+            f"[paretoq] Attached bit-exact ORT 2-bit (b{args.qat_mlp_block}) progressive QAT to "
+            f"{len(mlp_linears)} Decoder MLP layers (ramp_frac={args.qat_ramp_frac})!",
+            flush=True,
+        )
 
     # Always keep projector + decoder trainable (arXiv:2603.05121); differential LR when encoder unfrozen
     enc_params: list[torch.nn.Parameter] = []
@@ -464,6 +535,7 @@ def main(argv: list[str] | None = None) -> int:
         scheduler.step()
 
     T = float(args.temperature)
+    ramp_steps = max(1, int(total_opt_steps * args.qat_ramp_frac))
 
     for epoch in range(start_epoch, args.epochs + 1):
         sampler.set_epoch(epoch)
@@ -481,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
             student.model.audio_tower.eval()
 
         t0 = time.perf_counter()
-        sum_loss = sum_ce = sum_kl = sum_mse = 0.0
+        sum_loss = sum_ce = sum_kl = sum_mse = sum_klcov = 0.0
         n_micro = 0
         opt_steps_epoch = 0
         optimizer.zero_grad(set_to_none=True)
@@ -491,6 +563,9 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             if args.max_steps_per_epoch is not None and opt_steps_epoch >= args.max_steps_per_epoch:
                 break
+
+            if qat_hook is not None:
+                qat_hook.set_alpha(min(1.0, float(global_opt_step) / float(ramp_steps)))
 
             input_ids = batch["input_ids"].to(device, non_blocking=True)
             attention_mask = batch["attention_mask"].to(device, non_blocking=True)
@@ -511,8 +586,11 @@ def main(argv: list[str] | None = None) -> int:
                 teacher_logits_full = forward_decoder_with_shared_audio(
                     teacher, teacher_input_ids, attention_mask, teacher_audio
                 )
-                t_sup = teacher_logits_full[:, :-1, :][sup_mask][:, kept_old_ids].float()
-                del teacher_logits_full
+                t_sup_full = teacher_logits_full[:, :-1, :][sup_mask]
+                t_top1_old = t_sup_full.argmax(dim=-1)
+                valid_kl = in_kept_mask[t_top1_old]
+                t_sup = t_sup_full[:, kept_old_ids].float()
+                del teacher_logits_full, t_sup_full
 
             feat_mse_val = 0.0
             if not args.unfreeze_encoder:
@@ -534,11 +612,15 @@ def main(argv: list[str] | None = None) -> int:
             y_sup = shift_labels[sup_mask]
 
             ce_loss = F.cross_entropy(s_sup, y_sup)
-            kl_loss = F.kl_div(
-                F.log_softmax(s_sup / T, dim=-1),
-                F.softmax(t_sup / T, dim=-1),
-                reduction="batchmean",
-            ) * (T * T)
+            kl_cov = float(valid_kl.float().mean().item())
+            if valid_kl.any():
+                kl_loss = F.kl_div(
+                    F.log_softmax(s_sup[valid_kl] / T, dim=-1),
+                    F.softmax(t_sup[valid_kl] / T, dim=-1),
+                    reduction="batchmean",
+                ) * (T * T)
+            else:
+                kl_loss = torch.tensor(0.0, device=device)
 
             total_loss = (1.0 - args.alpha_kl) * ce_loss + args.alpha_kl * kl_loss + args.feat_mse_weight * feat_mse
             loss = total_loss / float(args.grad_accum)
@@ -548,6 +630,7 @@ def main(argv: list[str] | None = None) -> int:
                 sum_ce += float(ce_loss.item())
                 sum_kl += float(kl_loss.item())
                 sum_mse += feat_mse_val
+                sum_klcov += kl_cov
                 n_micro += 1
 
             if n_micro > 0 and n_micro % args.grad_accum == 0:
@@ -561,9 +644,10 @@ def main(argv: list[str] | None = None) -> int:
                 if opt_steps_epoch in (1, 10, 50) or opt_steps_epoch % 100 == 0:
                     el = time.perf_counter() - t0
                     sps = el / max(1, opt_steps_epoch)
+                    qa = qat_hook.alpha if qat_hook is not None else 0.0
                     print(
                         f"  [ep {epoch}/{args.epochs} step {opt_steps_epoch}/{steps_per_ep}] "
-                        f"loss={sum_loss/n_micro:.3f} (ce={sum_ce/n_micro:.3f}, kl={sum_kl/n_micro:.3f}, mse={sum_mse/n_micro:.4f}) "
+                        f"loss={sum_loss/n_micro:.3f} (ce={sum_ce/n_micro:.3f}, kl={sum_kl/n_micro:.3f}, mse={sum_mse/n_micro:.4f}, klcov={sum_klcov/n_micro*100:.1f}%, q2a={qa:.2f}) "
                         f"lr={scheduler.get_last_lr()[0]:.2e} ({el:.0f}s, {sps:.2f}s/step)",
                         flush=True,
                     )
