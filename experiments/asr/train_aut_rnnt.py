@@ -129,7 +129,7 @@ class StreamingShardDataset(IterableDataset):
         pending_meta: dict[str, dict[str, Any]] = {}
         audio_exts = (".flac", ".mp3", ".ogg", ".wav")
         try:
-            with tarfile.open(tar_p, "r") as tf:
+            with tarfile.open(tar_p, "r|") as tf:
                 for m in tf:
                     if not m.isfile():
                         continue

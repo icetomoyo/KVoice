@@ -12,6 +12,7 @@ Speed & quality breakthroughs:
 from __future__ import annotations
 
 import argparse
+import gc
 import io
 import json
 import math
@@ -289,7 +290,7 @@ def iter_cv22_tar(
             if acc_sec >= max_sec:
                 break
             try:
-                with tarfile.open(tar_p, "r") as tf:
+                with tarfile.open(tar_p, "r|*") as tf:
                     for member in tf:
                         if acc_sec >= max_sec:
                             break
@@ -320,6 +321,7 @@ def iter_cv22_tar(
                         )
             except Exception as e:
                 print(f"  [warn] tar read error {tar_p}: {e}", flush=True)
+            gc.collect()
 
 
 def iter_imda_part(
@@ -490,17 +492,26 @@ def build_dataset_shards(
 
 def train_tokenizer_from_shards(out_root: Path, vocab_size: int = 5120, max_zh_chars: int = 3400) -> Path:
     tok_path = out_root / "rnnt_tokenizer.json"
-    print(f"\n[tokenizer] Collecting transcripts across all shards in {out_root}...", flush=True)
+    print(f"\n[tokenizer] Collecting balanced transcripts across all shards in {out_root}...", flush=True)
     texts: list[str] = []
-    for tar_p in sorted(out_root.rglob("shard_*.tar")):
-        with tarfile.open(tar_p, "r") as tf:
-            for m in tf:
-                if m.name.endswith(".json"):
-                    fobj = tf.extractfile(m)
-                    if fobj is not None:
-                        meta = json.loads(fobj.read().decode("utf-8"))
-                        if meta.get("text"):
-                            texts.append(meta["text"])
+    # Cap per-dataset samples to 80,000 so RAM stays < 400 MB even on Standard 12 GB CPU!
+    for ds_dir in sorted(p for p in out_root.iterdir() if p.is_dir()):
+        ds_cnt = 0
+        for tar_p in sorted(ds_dir.glob("shard_*.tar")):
+            if ds_cnt >= 80000:
+                break
+            with tarfile.open(tar_p, "r|") as tf:
+                for m in tf:
+                    if ds_cnt >= 80000:
+                        break
+                    if m.name.endswith(".json"):
+                        fobj = tf.extractfile(m)
+                        if fobj is not None:
+                            meta = json.loads(fobj.read().decode("utf-8"))
+                            if meta.get("text"):
+                                texts.append(meta["text"])
+                                ds_cnt += 1
+        print(f"  [tokenizer] {ds_dir.name}: sampled {ds_cnt:,} transcripts", flush=True)
     print(f"[tokenizer] Training BilingualRNNTTokenizer (V={vocab_size}) on {len(texts):,} transcripts...", flush=True)
     tok = BilingualRNNTTokenizer.train(texts, vocab_size=vocab_size, max_zh_chars=max_zh_chars)
     tok.save(tok_path)
