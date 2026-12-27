@@ -211,10 +211,10 @@ def build_pruned_bpe_vocab(
     zh2_sorted = sorted(tier2_zh2, key=lambda t: vocab[t])
     en_sorted = sorted(tier2_en, key=lambda t: vocab[t])
     zi, ei = 0, 0
-    # 45% ZH multi-char words + 55% EN words (interleaved 9 ZH : 11 EN in rank order!)
+    # 35% ZH multi-char words + 65% EN words (interleaved 7 ZH : 13 EN in rank order so V=57k covers ~98% of BOTH!)
     step_k = 0
     while len(kept_base) < max_regular_tokens and (zi < len(zh2_sorted) or ei < len(en_sorted)):
-        want_zh = (step_k % 20) < 9
+        want_zh = (step_k % 20) < 7
         step_k += 1
         if want_zh and zi < len(zh2_sorted):
             try_add_with_closure(zh2_sorted[zi])
@@ -373,6 +373,8 @@ def prune_qwen3_asr_to_nano(
     encoder_ffn_dim: int = 0,
     decoder_mlp_dim: int = 0,
     target_vocab_size: int = 20480,
+    drop_decoder_layers: list[int] | None = None,
+    drop_encoder_layers: list[int] | None = None,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"[prune] Loading {source_model_id}...", flush=True)
@@ -422,9 +424,13 @@ def prune_qwen3_asr_to_nano(
     model.lm_head = torch.nn.Linear(hidden_size, padded_vocab_size, bias=False, dtype=old_embed.dtype)
     model.lm_head.weight = model.model.language_model.embed_tokens.weight  # preserve weight tying!
 
-    # 3. Prune Decoder layers (28 -> keep_decoder_layers, repair-aware boundary-anchored!) and optional MLP width
+    # 3. Prune Decoder layers (explicit drop list from sensitivity probe, or boundary-anchored fallback) + optional MLP width
     orig_dec_layers = len(model.model.language_model.layers)
-    dec_indices = select_boundary_anchored_indices(orig_dec_layers, keep_decoder_layers)
+    if drop_decoder_layers:
+        drop_set = set(drop_decoder_layers)
+        dec_indices = [i for i in range(orig_dec_layers) if i not in drop_set]
+    else:
+        dec_indices = select_boundary_anchored_indices(orig_dec_layers, keep_decoder_layers)
     kept_dec = torch.nn.ModuleList([model.model.language_model.layers[i] for i in dec_indices])
     for new_i, layer in enumerate(kept_dec):
         if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "layer_idx"):
@@ -439,10 +445,18 @@ def prune_qwen3_asr_to_nano(
         flush=True,
     )
 
-    # 4. Optional Encoder layer pruning (X-AuT) + optional FFN width pruning (Minitron)
+    # 4. Optional Encoder layer pruning (explicit drop list from sensitivity probe, or boundary-anchored fallback) + optional FFN width
     orig_enc_layers = len(model.model.audio_tower.layers)
     enc_indices = list(range(orig_enc_layers))
-    if keep_encoder_layers is not None and keep_encoder_layers < orig_enc_layers:
+    if drop_encoder_layers:
+        drop_eset = set(drop_encoder_layers)
+        enc_indices = [i for i in range(orig_enc_layers) if i not in drop_eset]
+        model.model.audio_tower.layers = torch.nn.ModuleList(
+            [model.model.audio_tower.layers[i] for i in enc_indices]
+        )
+        cfg.audio_config.encoder_layers = len(enc_indices)
+        cfg.audio_config.num_hidden_layers = len(enc_indices)
+    elif keep_encoder_layers is not None and keep_encoder_layers < orig_enc_layers:
         enc_indices = select_boundary_anchored_indices(orig_enc_layers, keep_encoder_layers)
         model.model.audio_tower.layers = torch.nn.ModuleList(
             [model.model.audio_tower.layers[i] for i in enc_indices]
@@ -547,7 +561,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--encoder-ffn-dim", type=int, default=2304, help="0 = keep original 3584")
     parser.add_argument("--decoder-mlp-dim", type=int, default=2048, help="0 = keep original 3072")
     parser.add_argument("--target-vocab-size", type=int, default=20480)
+    parser.add_argument("--drop-decoder-layers", type=str, default="", help="Comma-separated decoder layer indices to drop (e.g. '5,14,15,16')")
+    parser.add_argument("--drop-encoder-layers", type=str, default="", help="Comma-separated encoder layer indices to drop (e.g. '0,6,14,16')")
     args = parser.parse_args(argv)
+    drop_dec = [int(x.strip()) for x in args.drop_decoder_layers.split(",") if x.strip()] or None
+    drop_enc = [int(x.strip()) for x in args.drop_encoder_layers.split(",") if x.strip()] or None
     prune_qwen3_asr_to_nano(
         args.source,
         args.out_dir,
@@ -556,6 +574,8 @@ def main(argv: list[str] | None = None) -> int:
         encoder_ffn_dim=args.encoder_ffn_dim,
         decoder_mlp_dim=args.decoder_mlp_dim,
         target_vocab_size=args.target_vocab_size,
+        drop_decoder_layers=drop_dec,
+        drop_encoder_layers=drop_enc,
     )
     return 0
 
