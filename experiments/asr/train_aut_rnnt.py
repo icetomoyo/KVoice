@@ -109,9 +109,25 @@ class StreamingShardDataset(IterableDataset):
             tmp_p.replace(local_p)
         return local_p
 
+    @staticmethod
+    def _decode_audio_to_16k(data: bytes) -> np.ndarray | None:
+        try:
+            wav, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
+        except Exception:
+            return None
+        if wav.ndim > 1:
+            wav = wav.mean(axis=1)
+        if sr != SR and wav.size > 0:
+            from scipy.signal import resample_poly
+
+            g = math.gcd(int(sr), SR)
+            wav = resample_poly(wav, SR // g, int(sr) // g).astype(np.float32)
+        return wav
+
     def _iter_shard_clips(self, tar_p: Path) -> Iterator[tuple[np.ndarray, dict[str, Any]]]:
-        pending_ogg: dict[str, bytes] = {}
+        pending_audio: dict[str, bytes] = {}
         pending_meta: dict[str, dict[str, Any]] = {}
+        audio_exts = (".flac", ".mp3", ".ogg", ".wav")
         try:
             with tarfile.open(tar_p, "r") as tf:
                 for m in tf:
@@ -121,23 +137,27 @@ class StreamingShardDataset(IterableDataset):
                     if fobj is None:
                         continue
                     data = fobj.read()
-                    if m.name.endswith(".ogg"):
-                        key = m.name[:-4]
-                        if key in pending_meta:
-                            meta = pending_meta.pop(key)
-                            wav, _ = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
-                            yield wav, meta
-                        else:
-                            pending_ogg[key] = data
-                    elif m.name.endswith(".json"):
+                    if m.name.endswith(".json"):
                         key = m.name[:-5]
                         meta = json.loads(data.decode("utf-8"))
-                        if key in pending_ogg:
-                            odata = pending_ogg.pop(key)
-                            wav, _ = sf.read(io.BytesIO(odata), dtype="float32", always_2d=False)
-                            yield wav, meta
+                        if key in pending_audio:
+                            wav = self._decode_audio_to_16k(pending_audio.pop(key))
+                            if wav is not None:
+                                yield wav, meta
                         else:
                             pending_meta[key] = meta
+                    else:
+                        for ext in audio_exts:
+                            if m.name.endswith(ext):
+                                key = m.name[: -len(ext)]
+                                if key in pending_meta:
+                                    meta = pending_meta.pop(key)
+                                    wav = self._decode_audio_to_16k(data)
+                                    if wav is not None:
+                                        yield wav, meta
+                                else:
+                                    pending_audio[key] = data
+                                break
         except Exception as e:
             print(f"  [warn] Corrupted shard {tar_p.name}: {e}", flush=True)
 
