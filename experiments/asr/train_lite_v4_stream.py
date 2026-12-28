@@ -100,7 +100,7 @@ class BalancedLfrStreamDataset(IterableDataset):
             ids = encoder.encode(text)
             if not ids or len(ids) > 120:
                 continue
-            lfr, _ = extract_kaldi_lfr(wav)
+            lfr = extract_kaldi_lfr(wav)[0]
             if lfr.shape[0] < len(ids) + 2 or lfr.shape[0] < 8:
                 continue
             is_pure_zh = lang == "zh"
