@@ -55,6 +55,16 @@ from train_lite_stage1 import (  # noqa: E402
 )
 
 
+C1_CLEAN_WEIGHTS: dict[str, float] = {
+    "core": 0.45,        # Clean AISHELL-1 + LibriSpeech + AMI + FLEURS
+    "cv22_en": 0.18,     # Diverse English
+    "cv22_zh": 0.15,     # Diverse Mandarin
+    "imda_p4": 0.12,     # Real EN+ZH code-switching
+    "aishell3": 0.08,    # Clean studio Mandarin
+    "thchs30": 0.02,     # Clean Mandarin
+}
+
+
 class BalancedLfrStreamDataset(IterableDataset):
     """Cross-dataset balanced streaming Kaldi 80-mel LFR(7,6) dataset for FunASR-Nano 70L CTC."""
 
@@ -87,6 +97,7 @@ class BalancedLfrStreamDataset(IterableDataset):
         clip_iter = BalancedShardClipIterator(
             self.grouped_shards,
             local_cache_dir=self.local_cache_dir,
+            weights=C1_CLEAN_WEIGHTS,
             seed=self.seed,
             wid=wid,
             n_workers=n_workers,
@@ -173,13 +184,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--num-workers", type=int, default=4)
-    parser.add_argument("--total-steps", type=int, default=12000)
-    parser.add_argument("--eval-every-steps", type=int, default=2000)
+    parser.add_argument("--total-steps", type=int, default=4000)
+    parser.add_argument("--eval-every-steps", type=int, default=1000)
     parser.add_argument("--save-every-steps", type=int, default=1000)
-    parser.add_argument("--lr-top", type=float, default=4e-5)
-    parser.add_argument("--lr-core", type=float, default=1.5e-5)
-    parser.add_argument("--kl-zh-weight", type=float, default=0.20)
-    parser.add_argument("--qat-start-frac", type=float, default=0.75)
+    parser.add_argument("--lr-top", type=float, default=1.2e-5)
+    parser.add_argument("--lr-core", type=float, default=4e-6)
+    parser.add_argument("--kl-zh-weight", type=float, default=0.50)
+    parser.add_argument("--kl-all-langs", action="store_true", help="Apply Anchor KL to ALL languages to prevent forgetting")
+    parser.add_argument("--qat-start-frac", type=float, default=0.50)
     parser.add_argument("--qat-block-size", type=int, default=64)
     parser.add_argument("--concat-cs-prob", type=float, default=0.12)
     parser.add_argument("--ema-decay", type=float, default=0.999)
@@ -204,7 +216,9 @@ def main(argv: list[str] | None = None) -> int:
     if device.type == "cuda":
         autotune_sanm_kernels(device, amp_dtype)
 
-    grouped_shards = discover_dataset_shards(args.shards_dir)
+    grouped_shards = {k: v for k, v in discover_dataset_shards(args.shards_dir).items() if k in C1_CLEAN_WEIGHTS}
+    if not grouped_shards:
+        grouped_shards = discover_dataset_shards(args.shards_dir)
     n_shards = sum(len(v) for v in grouped_shards.values())
     print(
         f"[C1-Lite-v4] Device={device} (FP32 master + amp={amp_dtype}) | "
@@ -287,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     ema_state: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in student.state_dict().items()}
-    ckpt_version = "v4_stream_70l"
+    ckpt_version = "v4_1_clean_kl"
     latest_ckpt = args.out_dir / "latest_stage1.pt"
     best_ckpt = args.out_dir / "best_stage1.pt"
     hist_path = args.out_dir / "history.json"
@@ -413,13 +427,14 @@ def main(argv: list[str] | None = None) -> int:
         loss_ctc = ctc_loss_fn(s_full_logp.transpose(0, 1), flat_t, x_lens, t_lens)
 
         loss_kl = s_full_logp.new_tensor(0.0)
-        if teacher is not None and args.kl_zh_weight > 0.0 and float(zh_mask.sum().item()) > 0.0:
+        kl_mask = torch.ones_like(zh_mask) if args.kl_all_langs else zh_mask
+        if teacher is not None and args.kl_zh_weight > 0.0 and float(kl_mask.sum().item()) > 0.0:
             B, T, _ = x.shape
             mask_f = (torch.arange(T, device=device).unsqueeze(0) < x_lens.unsqueeze(1)).float()
             with torch.no_grad():
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
                     t_logits, _ = teacher(x, x_lens, return_hidden=True)
-            loss_kl = selective_topk_kl_loss(s_full_logp, t_logits, mask_f, zh_mask, temp=2.0, topk=64)
+            loss_kl = selective_topk_kl_loss(s_full_logp, t_logits, mask_f, kl_mask, temp=2.0, topk=64)
 
         loss = (loss_ctc + args.kl_zh_weight * loss_kl) / float(args.grad_accum)
         if torch.isfinite(loss):
