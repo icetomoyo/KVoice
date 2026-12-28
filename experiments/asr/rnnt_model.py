@@ -193,6 +193,7 @@ class AuTRNNTModel(nn.Module):
         *,
         ctc_weight: float = 0.3,
         max_rnnt_elems: int = 180_000_000,
+        normalize_by_target_len: bool = True,
     ) -> dict[str, torch.Tensor]:
         """Compute fused CUDA/CPU `rnnt_loss` + optional `ctc_weight * ctc_loss` with OOM-safe sub-batching."""
         enc_proj, enc_lens, enc_raw = self.encode(input_features, input_features_mask)
@@ -209,10 +210,11 @@ class AuTRNNTModel(nn.Module):
         u_plus_1 = dec_proj.shape[1]
         est_elems = bsz * t_max * u_plus_1 * self.vocab_size
         n_chunks = max(1, math.ceil(est_elems / max(1, max_rnnt_elems)))
+        total_toks = target_lens.float().sum().clamp(min=1.0)
 
         if n_chunks == 1:
             logits = self.joiner(enc_proj, dec_proj).float()
-            rnnt_loss = torchaudio.functional.rnnt_loss(
+            rnnt_sum = torchaudio.functional.rnnt_loss(
                 logits,
                 targets.to(torch.int32).contiguous(),
                 enc_lens.to(torch.int32).contiguous(),
@@ -220,12 +222,12 @@ class AuTRNNTModel(nn.Module):
                 blank=0,
                 clamp=0.0,
                 fused_log_softmax=True,
-                reduction="mean",
+                reduction="sum",
             )
+            rnnt_loss = (rnnt_sum / total_toks) if normalize_by_target_len else (rnnt_sum / float(bsz))
         else:
             chunk_sz = max(1, math.ceil(bsz / n_chunks))
             losses = []
-            weights = []
             for s in range(0, bsz, chunk_sz):
                 e = min(bsz, s + chunk_sz)
                 tl_sub = int(enc_lens[s:e].max().item())
@@ -245,8 +247,8 @@ class AuTRNNTModel(nn.Module):
                     reduction="sum",
                 )
                 losses.append(l_sub)
-                weights.append(e - s)
-            rnnt_loss = sum(losses) / float(sum(weights))
+            rnnt_sum = sum(losses)
+            rnnt_loss = (rnnt_sum / total_toks) if normalize_by_target_len else (rnnt_sum / float(bsz))
 
         ctc_loss = torch.tensor(0.0, device=device)
         if self.aux_ctc is not None and ctc_weight > 0.0:
@@ -300,4 +302,60 @@ class AuTRNNTModel(nn.Module):
                     ctx_t = torch.tensor([ctx], dtype=torch.long, device=device)
                     dec_out = self.predictor(ctx_t)[:, 0, :]
             results.append(hyps)
+        return results
+
+    @torch.no_grad()
+    def modified_beam_search(
+        self,
+        input_features: torch.Tensor,
+        input_features_mask: torch.Tensor,
+        *,
+        beam_size: int = 4,
+    ) -> list[list[int]]:
+        """Icefall-style Stateless RNN-T modified beam search (at most 1 symbol emitted per frame)."""
+        self.eval()
+        enc_proj, enc_lens, _ = self.encode(input_features, input_features_mask)
+        bsz = enc_proj.shape[0]
+        device = enc_proj.device
+        results: list[list[int]] = []
+
+        for b in range(bsz):
+            t_len = int(enc_lens[b].item())
+            # Each beam entry: (tokens_tuple, log_prob)
+            hyps: dict[tuple[int, ...], float] = {(): 0.0}
+            ctx_cache: dict[tuple[int, ...], torch.Tensor] = {}
+
+            def _get_dec(toks: tuple[int, ...]) -> torch.Tensor:
+                ctx = tuple(([0] * self.context_size + list(toks))[-self.context_size :])
+                out = ctx_cache.get(ctx)
+                if out is None:
+                    ctx_t = torch.tensor([list(ctx)], dtype=torch.long, device=device)
+                    out = self.predictor(ctx_t)[:, 0, :]  # (1, D)
+                    ctx_cache[ctx] = out
+                return out
+
+            for t in range(t_len):
+                enc_t = enc_proj[b : b + 1, t, :]  # (1, D)
+                beam_items = sorted(hyps.items(), key=lambda kv: kv[1], reverse=True)[:beam_size]
+                dec_batch = torch.cat([_get_dec(toks) for toks, _ in beam_items], dim=0)  # (K, D)
+                enc_batch = enc_t.expand(dec_batch.shape[0], -1)  # (K, D)
+                log_probs = F.log_softmax(self.joiner(enc_batch, dec_batch).float(), dim=-1)  # (K, V)
+                top_lp, top_ids = torch.topk(log_probs, k=min(beam_size + 2, self.vocab_size), dim=-1)
+
+                next_hyps: dict[tuple[int, ...], float] = {}
+                for ki, (toks, base_lp) in enumerate(beam_items):
+                    for lp_v, tid_v in zip(top_lp[ki].tolist(), top_ids[ki].tolist()):
+                        cand_toks = toks if tid_v == 0 else (toks + (int(tid_v),))
+                        cand_lp = base_lp + float(lp_v)
+                        prev = next_hyps.get(cand_toks)
+                        if prev is None:
+                            next_hyps[cand_toks] = cand_lp
+                        else:
+                            # Log-sum-exp recombination of identical token prefixes
+                            hi = max(prev, cand_lp)
+                            next_hyps[cand_toks] = hi + math.log(math.exp(prev - hi) + math.exp(cand_lp - hi))
+                hyps = dict(sorted(next_hyps.items(), key=lambda kv: kv[1], reverse=True)[:beam_size])
+
+            best_toks = max(hyps.items(), key=lambda kv: kv[1])[0] if hyps else ()
+            results.append(list(best_toks))
         return results
