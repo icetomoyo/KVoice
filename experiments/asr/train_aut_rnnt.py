@@ -359,24 +359,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.require_cuda and not torch.cuda.is_available():
         raise RuntimeError("--require-cuda set but CUDA is unavailable!")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    use_bf16_amp = (device.type == "cuda") and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16_amp else torch.float32
 
     tok_path = args.tokenizer or (args.shards_dir / "rnnt_tokenizer.json")
     tokenizer = BilingualRNNTTokenizer.load(tok_path)
     shard_paths = sorted(args.shards_dir.rglob("shard_*.tar"))
     assert shard_paths, f"No shard_*.tar found under {args.shards_dir}"
-    print(f"[data] Found {len(shard_paths)} shards | vocab={tokenizer.vocab_size} | device={device} ({dtype})", flush=True)
+    print(f"[data] Found {len(shard_paths)} shards | vocab={tokenizer.vocab_size} | device={device} (FP32 master + amp={amp_dtype})", flush=True)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     tokenizer.save(args.out_dir / "rnnt_tokenizer.json")
 
+    # CRITICAL: Keep master weights, AdamW states, and EMA weights strictly in FP32!
+    # Pure BF16 master weights suffer ULP underflow (enc_lr=1e-4 & EMA decay=0.999 round to 0!).
     model = AuTRNNTModel.from_pretrained_aut(
         args.source_model,
         vocab_size=tokenizer.vocab_size,
         joiner_dim=args.joiner_dim,
         context_size=args.context_size,
         keep_encoder_layers=args.keep_encoder_layers,
-    ).to(device=device, dtype=dtype)
+    ).to(device=device, dtype=torch.float32)
 
     latest_ckpt = args.out_dir / "latest.pt"
     best_ckpt = args.out_dir / "best.pt"
@@ -484,12 +487,13 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 model.audio_tower.train()
 
-            feats = batch["input_features"].to(device=device, dtype=dtype, non_blocking=True)
+            feats = batch["input_features"].to(device=device, dtype=torch.float32, non_blocking=True)
             fmask = batch["input_features_mask"].to(device=device, non_blocking=True)
             targets = batch["targets"].to(device=device, non_blocking=True)
             tlens = batch["target_lens"].to(device=device, non_blocking=True)
 
-            out = model.compute_loss(feats, fmask, targets, tlens, ctc_weight=args.ctc_weight)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_bf16_amp):
+                out = model.compute_loss(feats, fmask, targets, tlens, ctc_weight=args.ctc_weight)
             loss = out["loss"] / float(args.grad_accum)
             if torch.isfinite(loss):
                 loss.backward()
@@ -521,21 +525,30 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"  [ckpt] Saved resumable checkpoint at step {global_step} -> {latest_ckpt}", flush=True)
 
                 if args.eval_every_steps > 0 and (global_step % args.eval_every_steps == 0 or global_step == args.total_steps):
-                    # Evaluate EMA weights!
+                    # Evaluate BOTH live weights and FP32 EMA weights under BF16 autocast!
+                    t_ev = time.perf_counter()
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_bf16_amp):
+                        rep_live = evaluate_rnnt_on_frozen(model, tokenizer, args.eval_dir, device=device, dtype=torch.float32)
                     orig_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
                     model.load_state_dict(ema_state, strict=False)
-                    t_ev = time.perf_counter()
-                    rep = evaluate_rnnt_on_frozen(model, tokenizer, args.eval_dir, device=device, dtype=dtype)
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_bf16_amp):
+                        rep_ema = evaluate_rnnt_on_frozen(model, tokenizer, args.eval_dir, device=device, dtype=torch.float32)
                     ev_s = time.perf_counter() - t_ev
                     model.load_state_dict(orig_sd, strict=False)
                     model.train()
 
-                    ov = float(rep["overall"]["mer"])
+                    ov_live = float(rep_live["overall"]["mer"])
+                    ov_ema = float(rep_ema["overall"]["mer"])
+                    use_ema = ov_ema <= ov_live
+                    rep = rep_ema if use_ema else rep_live
+                    ov = ov_ema if use_ema else ov_live
                     pc = rep["per_category"]
                     row = {
                         "step": global_step,
                         "epoch": epoch,
                         "eval_mer": round(ov, 4),
+                        "live_mer": round(ov_live, 4),
+                        "ema_mer": round(ov_ema, 4),
                         "ascend_mer": round(pc["eval_ascend_cs"]["mer"], 4),
                         "fleurs_zh_mer": round(pc["eval_fleurs_zh"]["mer"], 4),
                         "fleurs_en_mer": round(pc["eval_fleurs_en"]["mer"], 4),
@@ -545,10 +558,10 @@ def main(argv: list[str] | None = None) -> int:
                     history.append(row)
                     hist_path.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
                     print(
-                        f"  >>> [EVAL 400 EMA step={global_step} ({ev_s:.0f}s)] "
-                        f"ALL={ov*100:.2f}% | ASCEND={row['ascend_mer']*100:.2f}% | "
-                        f"ZH={row['fleurs_zh_mer']*100:.2f}% | EN={row['fleurs_en_mer']*100:.2f}% | "
-                        f"LIB={row['libri_other_mer']*100:.2f}%",
+                        f"  >>> [EVAL 400 step={global_step} ({ev_s:.0f}s)] "
+                        f"LIVE={ov_live*100:.2f}% | EMA={ov_ema*100:.2f}% | BEST_VIEW: "
+                        f"ASCEND={row['ascend_mer']*100:.2f}% | ZH={row['fleurs_zh_mer']*100:.2f}% | "
+                        f"EN={row['fleurs_en_mer']*100:.2f}% | LIB={row['libri_other_mer']*100:.2f}%",
                         flush=True,
                     )
                     for si, (hy, rf) in enumerate(rep.get("_samples", [])[:3]):
@@ -558,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
                     if ov <= best_mer:
                         best_mer = ov
                         save_ckpt(best_ckpt)
-                        print(f"  *** Saved NEW BEST Transducer ({best_mer*100:.2f}%) -> {best_ckpt}", flush=True)
+                        print(f"  *** Saved NEW BEST Transducer ({best_mer*100:.2f}%, {'EMA' if use_ema else 'LIVE'}) -> {best_ckpt}", flush=True)
 
     print(f"\n[done] KVoice-ASR-Transducer best 400-clip MER = {best_mer*100:.2f}% -> {best_ckpt}", flush=True)
     return 0
