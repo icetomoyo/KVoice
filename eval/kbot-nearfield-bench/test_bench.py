@@ -184,6 +184,44 @@ class TestAsrScorer(unittest.TestCase):
         self.assertGreater(ov["mer"], 0.0)
         self.assertLess(ov["mer"], 0.25)
         self.assertIsNotNone(report["performance"]["rtf_p50"])
+        self.assertIsNotNone(report["performance"]["rtfx"])
+        self.assertIn("overall_norm", report)
+        self.assertIn("macro_mer", ov)
+        self.assertIn("ier", ov)
+        self.assertIn("rep_5gram_rate", ov)
+
+    def test_evaluator_v2_standard_normalization_and_metrics(self) -> None:
+        # 1. Chinese numbers TN, Traditional->Simplified, fillers, [UNK]
+        self.assertEqual(score_asr.pair_norm_mer("2011年8月15日有3万只", "二零一一年八月十五日有三万只"), 0.0)
+        self.assertEqual(score_asr.pair_norm_mer("臺灣語言測試", "台湾语言测试"), 0.0)
+        self.assertEqual(score_asr.pair_norm_mer("呃 我嗯觉得 [UNK] 没问题", "我觉得没问题"), 0.0)
+        # 2. English contractions, UK->US, spoken numbers, spaced acronyms, diacritics
+        self.assertEqual(score_asr.pair_norm_mer("I'm sure he won't see the splendours", "I am sure he will not see the splendors"), 0.0)
+        self.assertEqual(score_asr.pair_norm_mer("25 to 30 in 1940", "twenty five to thirty in nineteen forty"), 0.0)
+        self.assertEqual(score_asr.pair_norm_mer("studying e c e and a i at m s c", "studying ece and ai at msc"), 0.0)
+        self.assertEqual(score_asr.pair_norm_mer("bien élevé", "bien eleve"), 0.0)
+        # Guard: 'a' and 'i' in normal English should NOT collapse
+        self.assertEqual(score_asr.tokenize_standard("i am a big cat"), ["i", "am", "a", "big", "cat"])
+        # 3. 5-gram repetition hallucination & IER + Macro-MER + RTFx
+        prompts = [
+            {"id": "a1", "category": "cat_a", "text": "hello world", "terms": []},
+            {"id": "b1", "category": "cat_b", "text": "测试语音识别", "terms": []},
+        ]
+        preds = {
+            "a1": {"id": "a1", "hyp": "hello world", "audio_sec": 4.0, "infer_ms": 200.0},
+            "b1": {
+                "id": "b1",
+                "hyp": "测试语音识别测试语音识别测试语音识别",
+                "audio_sec": 6.0,
+                "infer_ms": 300.0,
+            },
+        }
+        rep = score_asr.score_predictions(prompts, preds, norm_mode="dual")
+        self.assertAlmostEqual(rep["performance"]["rtfx"], 20.0)
+        self.assertEqual(rep["overall_norm"]["rep_5gram_rate"], 0.5)
+        self.assertGreater(rep["overall_norm"]["ier"], 1.0)
+        # cat_a MER=0.0, cat_b MER=2.0 -> macro_mer = 1.0
+        self.assertAlmostEqual(rep["overall_norm"]["macro_mer"], 1.0)
 
 
 if __name__ == "__main__":

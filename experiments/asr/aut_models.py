@@ -42,8 +42,14 @@ def encode_aut_padded(
     audio_tower: nn.Module,
     input_features: torch.Tensor,
     input_features_mask: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run Qwen3ASREncoder and unpack packed flat output into `(B, T_max, 896)` + `enc_lens (B,)`."""
+    *,
+    return_packed: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run Qwen3ASREncoder and unpack packed flat output into `(B, T_max, 896)` + `enc_lens (B,)`.
+
+    If `return_packed=True`, also returns the exact flat `packed (sum(enc_lens), 896)` tensor
+    for zero-copy sharing with `Qwen3ASRForConditionalGeneration` teacher decoder.
+    """
     bsz, _, padded_len = input_features.shape
     chunk_len = int(audio_tower.n_window) * 2  # 100
     if padded_len % chunk_len != 0:
@@ -66,6 +72,8 @@ def encode_aut_padded(
         if li > 0:
             out[i, :li] = packed[offset : offset + li]
             offset += li
+    if return_packed:
+        return out, enc_lens, packed
     return out, enc_lens
 
 
@@ -359,16 +367,35 @@ class AuT2LAEDModel(nn.Module):
             "max_target_len": max_target_len,
         }
 
-    def forward(
+    def init_embeddings_from_svd(self, teacher_embed_weight: torch.Tensor) -> None:
+        """Initialize weight-tied `embed_tokens` via truncated SVD of Qwen3 teacher embeddings."""
+        with torch.no_grad():
+            w = teacher_embed_weight.detach().float()
+            n_tok, d_in = w.shape
+            if n_tok > self.embed_tokens.weight.shape[0]:
+                w = w[: self.embed_tokens.weight.shape[0]]
+            if d_in == self.d_dec:
+                proj = w
+            elif d_in > self.d_dec:
+                u, s, _ = torch.linalg.svd(w, full_matrices=False)
+                proj = u[:, : self.d_dec] * s[: self.d_dec].unsqueeze(0)
+            else:
+                proj = F.pad(w, (0, self.d_dec - d_in))
+            # Match standard Transformer embedding scale (~0.025) for stable AdamW warmup
+            cur_std = float(proj.std().item())
+            if cur_std > 1e-6:
+                proj = proj * (0.025 / cur_std)
+            self.embed_tokens.weight[: n_tok].copy_(proj.to(self.embed_tokens.weight.dtype))
+
+    def forward_from_enc(
         self,
-        input_features: torch.Tensor,
-        input_features_mask: torch.Tensor,
+        enc_out: torch.Tensor,
+        enc_lens: torch.Tensor,
         decoder_input_ids: torch.Tensor,
         *,
         enc_noise_std: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Returns `(aed_logits, aux_ctc_logits, aux_ctc_lens)`."""
-        enc_out, enc_lens = encode_aut_padded(self.audio_tower, input_features, input_features_mask)
+        """Run decoder + aux CTC from precomputed `(enc_out, enc_lens)` (enables zero-duplicate frozen teacher sharing)."""
         if self.training and enc_noise_std > 0.0:
             enc_out = enc_out + torch.randn_like(enc_out) * enc_noise_std
 
@@ -381,11 +408,9 @@ class AuT2LAEDModel(nn.Module):
         positions = torch.arange(l_dec, device=decoder_input_ids.device).unsqueeze(0)
         x = self.emb_drop(self.embed_tokens(decoder_input_ids) + self.pos_embed(positions))
 
-        # Causal mask (1, 1, L_dec, L_dec)
         causal = torch.triu(torch.full((l_dec, l_dec), -1e9, device=x.device, dtype=x.dtype), diagonal=1)
         self_bias = causal.unsqueeze(0).unsqueeze(0)
 
-        # Cross-attention padding mask (B, 1, 1, T_enc)
         enc_pad = torch.arange(t_enc, device=x.device).unsqueeze(0) >= enc_lens.unsqueeze(1)
         cross_bias = enc_pad.to(x.dtype).masked_fill(enc_pad, -1e9).unsqueeze(1).unsqueeze(2)
 
@@ -394,6 +419,18 @@ class AuT2LAEDModel(nn.Module):
 
         aed_logits = self.lm_head(self.dec_norm(x))
         return aed_logits, aux_ctc_logits, aux_ctc_lens
+
+    def forward(
+        self,
+        input_features: torch.Tensor,
+        input_features_mask: torch.Tensor,
+        decoder_input_ids: torch.Tensor,
+        *,
+        enc_noise_std: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(aed_logits, aux_ctc_logits, aux_ctc_lens)`."""
+        enc_out, enc_lens = encode_aut_padded(self.audio_tower, input_features, input_features_mask)
+        return self.forward_from_enc(enc_out, enc_lens, decoder_input_ids, enc_noise_std=enc_noise_std)
 
     @torch.no_grad()
     def generate_greedy(
@@ -468,3 +505,101 @@ class AuT2LAEDModel(nn.Module):
             cur_tokens = torch.tensor(next_ids, dtype=torch.long, device=enc_proj.device).unsqueeze(1)
 
         return generated
+
+    @torch.no_grad()
+    def generate_beam(
+        self,
+        input_features: torch.Tensor,
+        input_features_mask: torch.Tensor,
+        *,
+        bos_id: int,
+        eos_id: int,
+        beam_size: int = 4,
+        max_new_tokens: int = 128,
+        length_penalty: float = 0.6,
+        no_repeat_ngram_size: int = 4,
+    ) -> list[list[int]]:
+        """Offline KV-cached beam search decoding (runs per-utterance inside batch for simplicity & exactness)."""
+        enc_out, enc_lens = encode_aut_padded(self.audio_tower, input_features, input_features_mask)
+        enc_proj_all = self.enc_to_dec(enc_out)
+        bsz = enc_proj_all.shape[0]
+        device = enc_proj_all.device
+        results: list[list[int]] = []
+
+        for bi in range(bsz):
+            li = int(enc_lens[bi].item())
+            enc_i = enc_proj_all[bi : bi + 1, :li, :]  # (1, li, d)
+            # Precompute single-utterance cross K/V once and expand to active beams dynamically
+            base_cross = [(layer.cross_k(enc_i), layer.cross_v(enc_i)) for layer in self.decoder_layers]
+
+            # Beam state: (score, tokens, finished, past_kvs)
+            beams: list[tuple[float, list[int], bool, list[tuple[torch.Tensor, torch.Tensor] | None]]] = [
+                (0.0, [], False, [None] * len(self.decoder_layers))
+            ]
+
+            for step in range(min(max_new_tokens, self.max_target_len - 1)):
+                active_idx = [i for i, b in enumerate(beams) if not b[2]]
+                if not active_idx:
+                    break
+                cur_ids = torch.tensor(
+                    [[bos_id if step == 0 else beams[i][1][-1]] for i in active_idx],
+                    dtype=torch.long,
+                    device=device,
+                )
+                n_act = len(active_idx)
+                pos = torch.full((n_act, 1), step, dtype=torch.long, device=device)
+                x = self.embed_tokens(cur_ids) + self.pos_embed(pos)
+
+                next_kvs_per_layer: list[tuple[torch.Tensor, torch.Tensor]] = []
+                for layer_i, layer in enumerate(self.decoder_layers):
+                    if step == 0:
+                        past_kv = None
+                    else:
+                        pk = torch.cat([beams[i][3][layer_i][0] for i in active_idx], dim=0)  # type: ignore[index]
+                        pv = torch.cat([beams[i][3][layer_i][1] for i in active_idx], dim=0)  # type: ignore[index]
+                        past_kv = (pk, pv)
+                    ck = base_cross[layer_i][0].expand(n_act, -1, -1)
+                    cv = base_cross[layer_i][1].expand(n_act, -1, -1)
+                    x, new_kv = layer(
+                        x,
+                        enc_i.expand(n_act, -1, -1),
+                        self_attn_bias=None,
+                        cross_attn_bias=None,
+                        past_kv=past_kv,
+                        precomputed_cross_kv=(ck, cv),
+                    )
+                    next_kvs_per_layer.append(new_kv)
+
+                log_probs = F.log_softmax(self.lm_head(self.dec_norm(x))[:, 0, :].float(), dim=-1)
+
+                candidates: list[tuple[float, list[int], bool, list[tuple[torch.Tensor, torch.Tensor] | None]]] = [
+                    b for b in beams if b[2]
+                ]
+                for local_k, b_idx in enumerate(active_idx):
+                    b_score, b_toks, _, _ = beams[b_idx]
+                    row_lp = log_probs[local_k]
+                    if no_repeat_ngram_size >= 2 and len(b_toks) >= no_repeat_ngram_size - 1:
+                        prefix = tuple(b_toks[-(no_repeat_ngram_size - 1) :])
+                        for j in range(len(b_toks) - no_repeat_ngram_size + 1):
+                            if tuple(b_toks[j : j + no_repeat_ngram_size - 1]) == prefix:
+                                row_lp[b_toks[j + no_repeat_ngram_size - 1]] = -1e9
+                    topv, topi = torch.topk(row_lp, k=beam_size)
+                    kv_slice = [
+                        (next_kvs_per_layer[li][0][local_k : local_k + 1], next_kvs_per_layer[li][1][local_k : local_k + 1])
+                        for li in range(len(self.decoder_layers))
+                    ]
+                    for val, tid in zip(topv.tolist(), topi.tolist()):
+                        if tid == eos_id:
+                            candidates.append((b_score + val, list(b_toks), True, kv_slice))
+                        else:
+                            candidates.append((b_score + val, b_toks + [tid], False, kv_slice))
+
+                def _norm_score(item: tuple[float, list[int], bool, Any]) -> float:
+                    return item[0] / (((5.0 + max(1, len(item[1]))) / 6.0) ** length_penalty)
+
+                candidates.sort(key=_norm_score, reverse=True)
+                beams = candidates[:beam_size]
+
+            best = max(beams, key=lambda b: b[0] / (((5.0 + max(1, len(b[1]))) / 6.0) ** length_penalty))
+            results.append(best[1])
+        return results
