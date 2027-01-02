@@ -42,6 +42,9 @@ from huggingface_hub import hf_hub_download
 from tokenizers import Tokenizer
 from torch.utils.data import DataLoader, IterableDataset
 from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration, WhisperFeatureExtractor
+from transformers.utils import logging as hf_logging
+
+hf_logging.set_verbosity_error()
 
 ASR_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ASR_DIR.parents[1]
@@ -171,8 +174,8 @@ class BalancedDistilShardDataset(IterableDataset):
         seed: int = 42,
         concat_cs_prob: float = 0.12,
         spec_augment: bool = True,
-        max_dur_sec: float = 15.0,
-        max_target_tokens: int = 128,
+        max_dur_sec: float = 18.5,
+        max_target_tokens: int = 192,
     ) -> None:
         super().__init__()
         self.paired_shards = paired_shards

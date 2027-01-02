@@ -28,6 +28,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
+from transformers.utils import logging as hf_logging
+
+hf_logging.set_verbosity_error()
 
 ASR_DIR = Path(__file__).resolve().parent
 REPO_ROOT = ASR_DIR.parents[1]
@@ -76,6 +79,21 @@ DS_PRIORITY = [
     "imda_p3",
     "thchs30",
 ]
+
+# Conversational Singlish/code-switching datasets have heavier discourse-particle / annotation
+# divergence against Qwen3 teacher transcripts; allow a gentler MER ceiling so we don't starve CS.
+DATASET_MAX_MER_FLOOR: dict[str, float] = {
+    "imda_p4": 0.30,
+    "imda_p3": 0.30,
+}
+
+
+def _count_jsonl_lines(path: Path) -> int:
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            return sum(1 for ln in f if ln.strip())
+    except OSError:
+        return 0
 
 
 def _pad_feat_100(t: torch.Tensor) -> torch.Tensor:
@@ -276,8 +294,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", choices=("balanced_fast", "balanced_full", "all"), default="balanced_fast")
     parser.add_argument("--batch-size", type=int, default=0, help="0 = auto (64 on >=38GB A100, 32 on L4)")
     parser.add_argument("--max-mer", type=float, default=0.18, help="Evaluator-v2 standard normalized MER filter")
-    parser.add_argument("--max-new-tokens", type=int, default=96)
-    parser.add_argument("--max-dur-sec", type=float, default=15.0)
+    parser.add_argument("--max-new-tokens", type=int, default=192)
+    parser.add_argument("--max-dur-sec", type=float, default=18.5)
+    parser.add_argument(
+        "--min-existing-lines",
+        type=int,
+        default=50,
+        help="Re-label existing shard jsonl if it has fewer than this many kept clips (auto-heals starved shards)",
+    )
     parser.add_argument("--max-shards", type=int, default=0, help="Optional cap on total shards processed (0=all in preset)")
     parser.add_argument("--require-cuda", action="store_true")
     parser.add_argument("--mock-teacher", action="store_true", help="CPU smoke test mode without loading HF weights")
@@ -293,15 +317,26 @@ def main(argv: list[str] | None = None) -> int:
 
     pending: list[tuple[str, Path, Path]] = []
     done_count = 0
+    relabel_short = 0
     for ds_name, shard_p in plan:
         out_p = args.out_dir / ds_name / f"{shard_p.stem}.jsonl"
         if out_p.is_file() and out_p.stat().st_size > 0:
-            done_count += 1
-        else:
-            pending.append((ds_name, shard_p, out_p))
+            n_lines = _count_jsonl_lines(out_p)
+            if n_lines >= args.min_existing_lines:
+                done_count += 1
+                continue
+            relabel_short += 1
+            print(
+                f"  [relabel-short] {ds_name}/{shard_p.stem}.jsonl has only {n_lines} lines "
+                f"(< {args.min_existing_lines}) -> queued for relabel",
+                flush=True,
+            )
+        pending.append((ds_name, shard_p, out_p))
 
     print(
-        f"[label-shards] preset={args.preset} | plan={len(plan)} shards | already_done={done_count} | pending={len(pending)}",
+        f"[label-shards] preset={args.preset} | plan={len(plan)} shards | already_done={done_count} "
+        f"| relabel_short={relabel_short} | pending={len(pending)} "
+        f"| max_dur={args.max_dur_sec}s | max_new_tokens={args.max_new_tokens}",
         flush=True,
     )
     if not pending:
@@ -340,6 +375,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for idx, (ds_name, shard_p, out_p) in enumerate(pending, 1):
         ts = time.perf_counter()
+        eff_max_mer = max(float(args.max_mer), float(DATASET_MAX_MER_FLOOR.get(ds_name, 0.0)))
         rows, st = label_single_shard(
             shard_p,
             ds_name,
@@ -348,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
             device=device,
             dtype=dtype,
             batch_size=batch_size,
-            max_mer=args.max_mer,
+            max_mer=eff_max_mer,
             max_new_tokens=args.max_new_tokens,
             max_dur_sec=args.max_dur_sec,
             local_tmp_dir=args.local_tmp_dir,
@@ -371,8 +407,9 @@ def main(argv: list[str] | None = None) -> int:
         keep_pct = 100.0 * st["kept"] / max(1, st["total"] - st["skipped_dur"])
         print(
             f"  [{idx}/{len(pending)}] {ds_name}/{shard_p.stem}: kept={st['kept']}/{st['total']} "
-            f"({keep_pct:.1f}%, {shard_h:.2f}h, drop_mer={st['dropped_mer']}, loop={st['dropped_loop']}, "
-            f"trunc={st['dropped_trunc']}) in {shard_s:.1f}s | cum={total_kept:,} clips ({total_hours:.1f}h, {rate:.1f} clips/s)",
+            f"({keep_pct:.1f}%, {shard_h:.2f}h, skip_dur={st['skipped_dur']}, drop_mer={st['dropped_mer']}@{eff_max_mer:.2f}, "
+            f"loop={st['dropped_loop']}, trunc={st['dropped_trunc']}) in {shard_s:.1f}s | "
+            f"cum={total_kept:,} clips ({total_hours:.1f}h, {rate:.1f} clips/s)",
             flush=True,
         )
 
